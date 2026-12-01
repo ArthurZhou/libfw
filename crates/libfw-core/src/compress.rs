@@ -159,6 +159,28 @@ pub trait Decompressor: Send {
     /// Flushes any complete trailing frames and verifies the stream is
     /// well-formed (no truncated frames). Call exactly once.
     fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), DecompressError>;
+
+    /// Buffer compressed bytes for frame-by-frame decoding via
+    /// [`Decompressor::next_frame`].
+    ///
+    /// Unlike [`Decompressor::decompress`], this does not decode immediately,
+    /// allowing callers to drain one frame at a time and flush each frame
+    /// with O(1) peak memory regardless of compression ratio.
+    fn push(&mut self, input: &[u8]) -> Result<(), DecompressError>;
+
+    /// Decode at most one complete frame from the internal buffer into `out`.
+    ///
+    /// Returns `Ok(true)` if a frame was decoded (including a 0-byte
+    /// skippable frame) or `Ok(false)` when more compressed bytes are needed.
+    /// Enforces [`MAX_FRAME_OUTPUT`] per frame and [`MAX_PENDING_FRAME`] on
+    /// buffered incomplete frames.
+    fn next_frame(&mut self, out: &mut Vec<u8>) -> Result<bool, DecompressError>;
+
+    /// Mark end-of-stream after draining frames via [`Decompressor::next_frame`].
+    ///
+    /// Returns [`DecompressError::Truncated`] if unconsumed trailing bytes
+    /// remain.
+    fn finish_frames(&mut self) -> Result<(), DecompressError>;
 }
 
 /// Construct a compressor for `format`.
@@ -199,7 +221,7 @@ pub fn decompressor_with_limit(
     max_output_per_call: usize,
 ) -> Box<dyn Decompressor> {
     match format {
-        CompressionFormat::None => Box::new(PassthroughDecompressor),
+        CompressionFormat::None => Box::new(PassthroughDecompressor::default()),
         CompressionFormat::Zrip => Box::new(ZripDecompressor::with_max_output(max_output_per_call)),
     }
 }
@@ -225,7 +247,10 @@ impl Compressor for PassthroughCompressor {
     }
 }
 
-struct PassthroughDecompressor;
+#[derive(Default)]
+struct PassthroughDecompressor {
+    pending: Vec<u8>,
+}
 
 impl Decompressor for PassthroughDecompressor {
     fn format(&self) -> CompressionFormat {
@@ -238,6 +263,26 @@ impl Decompressor for PassthroughDecompressor {
     }
 
     fn finish(&mut self, _out: &mut Vec<u8>) -> Result<(), DecompressError> {
+        Ok(())
+    }
+
+    fn push(&mut self, input: &[u8]) -> Result<(), DecompressError> {
+        if !input.is_empty() {
+            self.pending.extend_from_slice(input);
+        }
+        Ok(())
+    }
+
+    fn next_frame(&mut self, out: &mut Vec<u8>) -> Result<bool, DecompressError> {
+        if self.pending.is_empty() {
+            return Ok(false);
+        }
+        out.extend_from_slice(&self.pending);
+        self.pending.clear();
+        Ok(true)
+    }
+
+    fn finish_frames(&mut self) -> Result<(), DecompressError> {
         Ok(())
     }
 }
@@ -303,6 +348,8 @@ impl Compressor for ZripCompressor {
 pub struct ZripDecompressor {
     /// Compressed bytes not yet turned into complete frames.
     pending: Vec<u8>,
+    /// Read cursor inside `pending` to avoid O(n²) memmoves across frames.
+    cursor: usize,
     finished: bool,
     /// Hard cap on the total bytes appended to `out` during a single
     /// [`Decompressor::decompress`] / [`Decompressor::finish`] call.
@@ -320,21 +367,30 @@ impl ZripDecompressor {
     pub fn with_max_output(max_output_per_call: usize) -> Self {
         ZripDecompressor {
             pending: Vec::with_capacity(STREAM_BUF_SIZE),
+            cursor: 0,
             finished: false,
             max_output_per_call,
         }
+    }
+
+    fn compact_pending(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        if self.cursor >= self.pending.len() {
+            self.pending.clear();
+        } else {
+            self.pending.drain(..self.cursor);
+        }
+        self.cursor = 0;
     }
 
     /// Decode as many complete frames as `pending` holds, appending at most
     /// `max_add` bytes to `out` across the whole call.
     fn drain_frames(&mut self, out: &mut Vec<u8>, max_add: usize) -> Result<(), DecompressError> {
         let mut added = 0usize;
-        // Consume via a cursor and compact `pending` once at the end: a
-        // per-frame `drain(..len)` would memmove the whole remaining buffer
-        // for every frame (O(n²) across a many-frame stream).
-        let mut consumed = 0usize;
         loop {
-            let boundary = frame_boundary(&self.pending[consumed..]);
+            let boundary = frame_boundary(&self.pending[self.cursor..]);
             match boundary {
                 FrameBoundary::Complete { len, content_size } => {
                     if content_size.is_some_and(|cs| cs > MAX_FRAME_OUTPUT as u64) {
@@ -343,7 +399,7 @@ impl ZripDecompressor {
                         });
                     }
                     let decoded = {
-                        let frame = &self.pending[consumed..consumed + len];
+                        let frame = &self.pending[self.cursor..self.cursor + len];
                         zrip::decompress_with_limit(frame, MAX_FRAME_OUTPUT).map_err(|e| {
                             DecompressError::Io(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
@@ -358,14 +414,10 @@ impl ZripDecompressor {
                     }
                     out.extend_from_slice(&decoded);
                     added = added.saturating_add(decoded.len());
-                    consumed += len;
+                    self.cursor += len;
                 }
                 FrameBoundary::Incomplete => {
-                    // Keep the one compaction cheap: only memmove when the
-                    // consumed prefix is non-trivially large.
-                    if consumed > 0 {
-                        self.pending.drain(..consumed);
-                    }
+                    self.compact_pending();
                     return Ok(());
                 }
                 FrameBoundary::Invalid => {
@@ -391,16 +443,9 @@ impl Decompressor for ZripDecompressor {
     }
 
     fn decompress(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), DecompressError> {
-        if self.finished {
-            return Err(DecompressError::Io(std::io::Error::other(
-                "decompressor already finished",
-            )));
-        }
-        if !input.is_empty() {
-            self.pending.extend_from_slice(input);
-        }
+        self.push(input)?;
         self.drain_frames(out, self.max_output_per_call)?;
-        if self.pending.len() > MAX_PENDING_FRAME {
+        if self.pending.len().saturating_sub(self.cursor) > MAX_PENDING_FRAME {
             return Err(DecompressError::TooLarge {
                 limit: MAX_PENDING_FRAME,
             });
@@ -414,6 +459,78 @@ impl Decompressor for ZripDecompressor {
         }
         self.finished = true;
         self.drain_frames(out, self.max_output_per_call)?;
+        let remaining = self.pending.len().saturating_sub(self.cursor);
+        if remaining > 0 {
+            return Err(DecompressError::Truncated(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("{remaining} trailing compressed bytes"),
+            )));
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, input: &[u8]) -> Result<(), DecompressError> {
+        if self.finished {
+            return Err(DecompressError::Io(std::io::Error::other(
+                "decompressor already finished",
+            )));
+        }
+        if !input.is_empty() {
+            if self.cursor >= STREAM_BUF_SIZE || self.cursor == self.pending.len() {
+                self.compact_pending();
+            }
+            self.pending.extend_from_slice(input);
+        }
+        Ok(())
+    }
+
+    fn next_frame(&mut self, out: &mut Vec<u8>) -> Result<bool, DecompressError> {
+        let boundary = frame_boundary(&self.pending[self.cursor..]);
+        match boundary {
+            FrameBoundary::Complete { len, content_size } => {
+                if content_size.is_some_and(|cs| cs > MAX_FRAME_OUTPUT as u64) {
+                    return Err(DecompressError::TooLarge {
+                        limit: MAX_FRAME_OUTPUT,
+                    });
+                }
+                let decoded = {
+                    let frame = &self.pending[self.cursor..self.cursor + len];
+                    zrip::decompress_with_limit(frame, MAX_FRAME_OUTPUT).map_err(|e| {
+                        DecompressError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e,
+                        ))
+                    })?
+                };
+                out.extend_from_slice(&decoded);
+                self.cursor += len;
+                if self.cursor >= self.pending.len() || self.cursor >= STREAM_BUF_SIZE {
+                    self.compact_pending();
+                }
+                Ok(true)
+            }
+            FrameBoundary::Incomplete => {
+                self.compact_pending();
+                if self.pending.len() > MAX_PENDING_FRAME {
+                    return Err(DecompressError::TooLarge {
+                        limit: MAX_PENDING_FRAME,
+                    });
+                }
+                Ok(false)
+            }
+            FrameBoundary::Invalid => Err(DecompressError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid zstd frame data",
+            ))),
+        }
+    }
+
+    fn finish_frames(&mut self) -> Result<(), DecompressError> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        self.compact_pending();
         if !self.pending.is_empty() {
             return Err(DecompressError::Truncated(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -518,9 +635,14 @@ fn zstd_frame_boundary(buf: &[u8]) -> FrameBoundary {
         return FrameBoundary::Incomplete;
     }
     let content_size = if fcs_size > 0 {
+        let fcs_start = hdr_len - fcs_size;
         let mut v = 0u64;
-        for (i, &b) in buf[5..5 + fcs_size].iter().enumerate() {
+        for (i, &b) in buf[fcs_start..hdr_len].iter().enumerate() {
             v |= (b as u64) << (8 * i);
+        }
+        // RFC 8878 §3.1.1.1.4: 2-byte Frame_Content_Size encodes (value - 256).
+        if fcs_size == 2 {
+            v = v.saturating_add(256);
         }
         Some(v)
     } else {
@@ -530,10 +652,10 @@ fn zstd_frame_boundary(buf: &[u8]) -> FrameBoundary {
     // Walk blocks until the last-block flag.
     let mut off = hdr_len;
     loop {
-        if buf.len() < off + 3 {
+        if buf.len() < off.saturating_add(3) {
             return FrameBoundary::Incomplete;
         }
-        // Standard zstd block header (as read by the reference decoder):
+        // Standard zstd block header (RFC 8878 §3.1.1.2):
         // bit 0 = last_block, bits 1..=2 = block_type, bits 3..=23 = size.
         let block_header = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], 0]);
         let last = block_header & 0x01 != 0;
@@ -543,7 +665,9 @@ fn zstd_frame_boundary(buf: &[u8]) -> FrameBoundary {
             // Reserved block type.
             return FrameBoundary::Invalid;
         }
-        off += 3 + block_size;
+        // RLE blocks (block_type == 1) carry a 1-byte wire payload regardless of block_size.
+        let payload_len = if block_type == 1 { 1 } else { block_size };
+        off = off.saturating_add(3).saturating_add(payload_len);
         if off > MAX_PENDING_FRAME {
             return FrameBoundary::Invalid;
         }
@@ -552,7 +676,10 @@ fn zstd_frame_boundary(buf: &[u8]) -> FrameBoundary {
         }
     }
     if checksum {
-        off += 4;
+        off = off.saturating_add(4);
+        if off > MAX_PENDING_FRAME {
+            return FrameBoundary::Invalid;
+        }
     }
     if buf.len() < off {
         return FrameBoundary::Incomplete;
@@ -771,5 +898,94 @@ mod tests {
         d.decompress(&zstd_enc, &mut plain).unwrap();
         d.finish(&mut plain).unwrap();
         assert_eq!(plain, data);
+    }
+
+    #[test]
+    fn frame_parser_handles_non_single_segment_fcs2_and_rle_blocks() {
+        // 1. Standard zstd frame with !single_segment (window byte present),
+        //    fcs_flag = 1 (2-byte FCS with +256 bias), and an RLE block
+        //    (block_type = 1, wire payload = 1 byte, regenerated size = 1000).
+        //    Magic(4) + Descriptor(1) + Window(1) + FCS(2) + BlockHdr(3) + RLE(1) = 12 bytes.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&ZSTD_MAGIC.to_le_bytes());
+        // fcs_flag = 1 (bits 6..=7 => 0x40), single_segment = 0, checksum = 0, dict_id = 0
+        frame.push(0x40);
+        frame.push(0x00); // window descriptor
+        // FCS = 1000 - 256 = 744 = 0x02E8
+        frame.extend_from_slice(&744u16.to_le_bytes());
+        // RLE block: last = 1 (bit 0), block_type = 1 (bits 1..=2 => 0x02), block_size = 1000
+        let bh: u32 = 1 | (1 << 1) | (1000 << 3);
+        frame.extend_from_slice(&bh.to_le_bytes()[..3]);
+        frame.push(0xAA); // single RLE byte
+
+        match frame_boundary(&frame) {
+            FrameBoundary::Complete { len, content_size } => {
+                assert_eq!(len, frame.len());
+                assert_eq!(content_size, Some(1000));
+            }
+            other => panic!(
+                "expected Complete, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+
+        // Verify ZripDecompressor decodes this RLE + !single_segment + fcs2 frame cleanly.
+        let mut d = ZripDecompressor::new();
+        let mut plain = Vec::new();
+        d.decompress(&frame, &mut plain).unwrap();
+        d.finish(&mut plain).unwrap();
+        assert_eq!(plain, vec![0xAA; 1000]);
+
+        // 2. Non-single-segment 8-byte FCS exceeding MAX_FRAME_OUTPUT must NOT
+        //    be truncated by reading from offset 5 instead of hdr_len - 8.
+        let mut huge_fcs = Vec::new();
+        huge_fcs.extend_from_slice(&ZSTD_MAGIC.to_le_bytes());
+        // fcs_flag = 3 (8-byte FCS => 0xC0), single_segment = 0
+        huge_fcs.push(0xC0);
+        huge_fcs.push(0x00); // window descriptor
+        let declared_size: u64 = (MAX_FRAME_OUTPUT as u64) + 1;
+        huge_fcs.extend_from_slice(&declared_size.to_le_bytes());
+        let empty_raw_last: u32 = 1; // last=1, raw=0, size=0
+        huge_fcs.extend_from_slice(&empty_raw_last.to_le_bytes()[..3]);
+        match frame_boundary(&huge_fcs) {
+            FrameBoundary::Complete { len, content_size } => {
+                assert_eq!(len, huge_fcs.len());
+                assert_eq!(content_size, Some(declared_size));
+            }
+            _ => panic!("expected Complete for huge_fcs"),
+        }
+        let mut d2 = ZripDecompressor::new();
+        let mut out2 = Vec::new();
+        assert!(matches!(
+            d2.decompress(&huge_fcs, &mut out2),
+            Err(DecompressError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn per_frame_api_decodes_over_16mib_highly_compressible_payload() {
+        // 24 MiB of zeros (12 x 2 MiB frames) compresses to a tiny payload that
+        // arrives in a single network chunk. Per-frame decoding must succeed
+        // without hitting MAX_OUTPUT_PER_CALL (16 MiB).
+        let mut compressed = Vec::new();
+        let zeros = vec![0u8; MAX_FRAME_OUTPUT];
+        for _ in 0..12 {
+            let mut c = ZripCompressor::new(ZRIP_DEFAULT_LEVEL).unwrap();
+            c.compress(&zeros, &mut compressed).unwrap();
+            c.finish(&mut compressed).unwrap();
+        }
+        assert!(compressed.len() < STREAM_BUF_SIZE);
+
+        let mut d = decompressor(CompressionFormat::Zrip);
+        d.push(&compressed).unwrap();
+        let mut total = 0usize;
+        let mut frame_buf = Vec::new();
+        while d.next_frame(&mut frame_buf).unwrap() {
+            assert!(frame_buf.len() <= MAX_FRAME_OUTPUT);
+            total += frame_buf.len();
+            frame_buf.clear();
+        }
+        d.finish_frames().unwrap();
+        assert_eq!(total, 12 * MAX_FRAME_OUTPUT);
     }
 }

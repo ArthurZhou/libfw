@@ -23,7 +23,8 @@ export type LibfwErrorCode =
 export declare class LibfwError extends Error {
   readonly name: 'LibfwError';
   readonly code: LibfwErrorCode;
-  constructor(message: string, code?: LibfwErrorCode);
+  readonly status?: number;
+  constructor(message: string, code?: LibfwErrorCode, status?: number);
 }
 
 /** A file scheduled for upload. */
@@ -128,13 +129,10 @@ export interface LibfwClientOptions {
   /**
    * Negotiate zrip compression. Default `true`.
    *
-   * Compression runs in WASM, so it costs CPU per byte: on a fast link
-   * (LAN/loopback, or anything above roughly 30 MiB/s) turning it off is
-   * several times faster end to end — the same 32 MiB file uploaded at
-   * ~19 MiB/s compressed and ~125 MiB/s uncompressed in Chromium. It pays for
-   * itself only when the link is slower than the compressor (WAN, mobile).
-   * With `false`, uploads also take the zero-copy path: the engine hands the
-   * browser a `Blob` of the chunk and never touches the bytes itself.
+   * Compression runs in WASM, trading CPU for reduced wire size. On fast links
+   * (LAN/loopback), disabling compression avoids WASM encoding overhead and
+   * enables the zero-copy `Blob` upload path where the browser streams file
+   * slices directly.
    */
   compress?: boolean;
   /**
@@ -193,20 +191,13 @@ export interface LibfwClientOptions {
    */
   maxFallbackBytes?: number;
   /**
-   * Enable the adaptive tuning engine: the engine probes the server's
-   * `/capabilities` limits and TCP-style ramps the per-file window and
-   * cross-file concurrency from the advertised minimums using real transfer
-   * stats. The chunk size follows the measured throughput (~400 ms of it,
-   * clamped into the advertised range), starting from the configured
-   * `chunkSize` — a chunk is the unit of per-request overhead, so a small
-   * start costs thousands of round trips for the same bytes. The zrip level
-   * is a client policy from `compressLevel`, never ramped. When disabled the
-   * configured static values are used as-is. Default `false`.
+   * Enable the adaptive tuning engine: probes `/capabilities` and ramps
+   * per-file window and cross-file concurrency from the advertised minimums
+   * using real transfer stats, while sizing chunks from measured throughput
+   * and latency. The zrip level follows `compressLevel` and is never ramped.
    *
-   * Tuning state lives in memory for this client instance (a settle is reused
-   * by later transfers and dropped on failure) **and** is cached in
-   * `localStorage` per origin + direction, so a page reload does not re-ramp.
-   * See `tuneTtlMs` for the lifetime of that cache. Default `false`.
+   * Settled parameters are kept in memory for this client instance and cached
+   * in `localStorage` per origin and direction for `tuneTtlMs`. Default `false`.
    */
   autoTune?: boolean;
   /**
@@ -289,8 +280,9 @@ export declare class LibfwClient {
   /**
    * Upload files to the server.
    *
-   * `files` may be a `FileList`, `File[]`, or `UploadEntry[]`. When omitted,
-   * a local directory is selected with `showDirectoryPicker()`.
+   * `files` may be a `FileList`, `File[]`, `UploadFileEntry[]`, or
+   * `UploadEntry[]`. When omitted, a local directory is selected with
+   * `showDirectoryPicker()`.
    *
    * @param token bearer token
    * @param files files (or plan entries) to upload
@@ -312,9 +304,8 @@ export declare class LibfwClient {
 
   /**
    * Current engine state.
-   * @returns `idle | downloading | uploading | paused | completed | failed`
    */
-  state(): string;
+  state(): 'idle' | 'downloading' | 'uploading' | 'paused' | 'completed' | 'failed';
 
   /** Progress in `[0, 1]`. */
   progress(): number;

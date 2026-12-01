@@ -14,6 +14,7 @@ use crate::js::Callbacks;
 use crate::state::{TaskControl, TaskState};
 use crate::tune::{TuningEngine, TuneHandle, TuneParams, TransferKind, now_ms};
 
+/// Install the browser console panic hook when the WASM module is loaded.
 #[wasm_bindgen(start)]
 pub fn start() {
     console_error_panic_hook::set_once();
@@ -248,9 +249,11 @@ impl LibfwClient {
         self.control.pause();
     }
 
-    /// Resume a paused transfer.
+    /// Resume a paused transfer and reset the active tuning window clock so
+    /// pause duration does not distort throughput measurements.
     pub fn resume(&self) {
         self.control.resume();
+        self.tune.borrow_mut().on_resume(now_ms(), self.control.done_bytes());
     }
 
     /// Cancel the active transfer (state → `failed`).
@@ -302,7 +305,7 @@ async fn prepare_transfer(
     direction: TransferKind,
 ) -> Result<i32, LibfwError> {
     let caps = if config.auto_tune {
-        match crate::http::fetch_capabilities(base_url, config.timeout_ms).await {
+        match crate::http::fetch_capabilities(base_url, config, control).await {
             Ok(c) => c,
             Err(LibfwError::Http { status: 404, .. }) => {
                 tune.borrow_mut().set_enabled(false);
@@ -329,7 +332,7 @@ async fn prepare_transfer(
         // Scope the persisted settle to this server: different origins have
         // different links, so they must not share a tuning result.
         t.set_origin(base_url);
-        t.begin_transfer(&caps, now_ms(), &static_params)
+        t.begin_transfer_at(&caps, now_ms(), crate::tune::wall_clock_ms(), &static_params)
     };
     control.set_max_parallel(params.request_budget());
     Ok(params.compress_level)

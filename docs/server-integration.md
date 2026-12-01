@@ -200,7 +200,8 @@ Methods:
 `FsStorage::new(root)` serves a local directory and is the reference
 implementation:
 
-- Paths are normalized and traversal is rejected (`..`, absolute paths, NUL).
+- Paths are normalized and traversal is rejected (`..`, absolute paths,
+  backslashes, Windows drive prefixes, and NUL bytes).
 - Every path component is checked against symlinks asynchronously, so a
   symlink planted inside the root cannot redirect a read or write outside it.
 - Uploads stream into a temp file and are atomically renamed on commit.
@@ -218,9 +219,10 @@ implementation:
   path, so same-named files in different directories never share a temp. When
   `dir` is on another filesystem the commit copies into a hidden sibling and
   renames it, so the target still flips atomically (at the cost of one copy).
-- Range reads (`.blocks` parsing, `received_ranges`) are serialized per
-  target with an internal lock registry, so concurrent chunks of different
-  files never block each other while writers of the same file take turns.
+- Concurrent chunk writes to the same upload session run in parallel via
+  positional I/O. An internal per-target lock only guards short metadata
+  operations (session creation, `.blocks` sidecar updates, `received_ranges`,
+  commit/abort), never the duration of a request body write.
 
 ### Custom backends
 
@@ -393,9 +395,11 @@ QUIC stream with no head-of-line blocking.
 proxy kills healthy slow links.
 
 **CORS.** Only needed when the browser SDK is served from a different origin
-than the API. Both example servers allow permissive CORS for development;
-restrict it in production and allow the `Authorization`, `Range`,
-`If-Range`, `If-None-Match`, `x-libfw-*` headers.
+than the API. Restrict allowed origins in production, allow request headers
+`Authorization`, `Range`, `If-Range`, `If-None-Match`, and `x-libfw-*`
+(including `x-libfw-accept-compress`), and expose response headers `ETag`,
+`Content-Range`, `Content-Length`, `Accept-Ranges`, `x-libfw-compress`, and
+`x-libfw-compress-level`.
 
 **Observability.** `libfw-server` emits `tracing` events for upload session
 cleanup and storage failures; add `TraceLayer` from `tower-http` for request
@@ -430,11 +434,13 @@ The axum example reads these environment variables:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `LIBFW_PATH_KEY` | unset | 64-hex-char key → enable `EncryptedPathCodec` |
+| `LIBFW_PATH_KEY` | unset | 64-hex-char key → enable `EncryptedPathCodec` (fails fast on startup if invalid) |
 | `LIBFW_CLEANUP_INTERVAL` | `3600` | sweep period (`30s`, `5m`, `2h`, `1d`) |
 | `LIBFW_SESSION_TTL` | `24h` | max age of an abandoned session temp |
-| `LIBFW_TEMP_DIR` | unset | keep in-flight temps in this directory instead of the served tree |
+| `LIBFW_TEMP_DIR` | unset | canonicalized directory for in-flight temps outside the served tree |
 
-It also serves `GET /health` (service name, version, protocol, storage root)
-and `GET /sdk/*` from the repository's `sdk/` directory, which is how the web
-UI loads the WASM engine.
+It also serves `GET /health` (service name, version, protocol) and
+`GET /sdk/*` from the repository's `sdk/` directory for the web UI. See
+[examples/axum-server/README.md](../examples/axum-server/README.md) and
+[examples/actix-server/README.md](../examples/actix-server/README.md) for
+example-specific details.

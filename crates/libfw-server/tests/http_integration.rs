@@ -1009,3 +1009,133 @@ async fn listing_missing_dir_is_404_not_500() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn bearer_auth_is_case_insensitive_and_401_includes_www_authenticate() {
+    let app = app(DevVerifier);
+
+    // Lowercase `bearer` scheme succeeds.
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, HeaderValue::from_static("bearer tok"));
+    let resp = app
+        .clone()
+        .oneshot(request("GET", "/file/missing.txt", headers, Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // Empty token after `Bearer ` → 401 with `WWW-Authenticate: Bearer`.
+    let mut empty_headers = HeaderMap::new();
+    empty_headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer   "));
+    let resp = app
+        .oneshot(request("GET", "/file/missing.txt", empty_headers, Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        resp.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+        "Bearer"
+    );
+}
+
+#[tokio::test]
+async fn download_negotiates_x_libfw_accept_compress_and_sets_vary_and_cache_control() {
+    let app = app(DevVerifier);
+    let payload = b"hello proxy-safe compression ".repeat(100);
+    let meta = libfw_core::metadata::FileMeta::new("proxy.bin", payload.len() as u64, 0);
+    let mut up_headers = auth_header("tok");
+    up_headers.insert(
+        HEADER_FILE_META,
+        HeaderValue::from_str(&encode_file_meta_header(&meta)).unwrap(),
+    );
+    let resp = app
+        .clone()
+        .oneshot(request("POST", "/file/proxy.bin", up_headers, Body::from(payload.clone())))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // Request with `x-libfw-accept-compress: zrip` (without Accept-Encoding).
+    let mut dl_headers = auth_header("tok");
+    dl_headers.insert(
+        libfw_server::HEADER_ACCEPT_COMPRESS,
+        HeaderValue::from_static("zrip"),
+    );
+    let resp = app
+        .clone()
+        .oneshot(request("GET", "/file/proxy.bin", dl_headers, Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get(HEADER_COMPRESS).unwrap(), "zrip");
+    assert_eq!(
+        resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-transform"
+    );
+    let vary = resp.headers().get(header::VARY).unwrap().to_str().unwrap();
+    assert!(vary.contains("Accept-Encoding") && vary.contains("x-libfw-accept-compress"));
+    let etag = resp.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
+
+    // 304 Not Modified must include ETag and Vary (RFC 9110 §15.4.5).
+    let mut inm_headers = auth_header("tok");
+    inm_headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
+    let resp304 = app
+        .oneshot(request("GET", "/file/proxy.bin", inm_headers, Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(resp304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(resp304.headers().get(header::ETAG).unwrap(), &etag);
+    assert!(resp304.headers().get(header::VARY).is_some());
+}
+
+#[tokio::test]
+async fn oversized_session_id_returns_400() {
+    let app = app(DevVerifier);
+    let meta = libfw_core::metadata::FileMeta::new("s.txt", 4, 0);
+    let mut headers = auth_header("tok");
+    headers.insert(
+        HEADER_FILE_META,
+        HeaderValue::from_str(&encode_file_meta_header(&meta)).unwrap(),
+    );
+    headers.insert(
+        HEADER_SESSION,
+        HeaderValue::from_str(&"x".repeat(129)).unwrap(),
+    );
+    let resp = app
+        .oneshot(request("POST", "/file/s.txt", headers, Body::from(b"1234".to_vec())))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn highly_compressible_20mib_upload_succeeds_without_per_call_limit_rejection() {
+    use libfw_core::compress::{CompressionFormat, MAX_FRAME_OUTPUT, compressor};
+
+    let app = app(DevVerifier);
+    // 20 MiB of zeros (10 x 2 MiB frames) compresses to a few KiB in one HTTP chunk.
+    let total_size = 10 * MAX_FRAME_OUTPUT;
+    let zeros = vec![0u8; MAX_FRAME_OUTPUT];
+    let mut compressed = Vec::new();
+    for _ in 0..10 {
+        let mut c = compressor(CompressionFormat::Zrip).unwrap();
+        c.compress(&zeros, &mut compressed).unwrap();
+        c.finish(&mut compressed).unwrap();
+    }
+    assert!(compressed.len() < 64 * 1024);
+
+    let meta = libfw_core::metadata::FileMeta::new("zeros20m.bin", total_size as u64, 0);
+    let mut headers = auth_header("tok");
+    headers.insert(
+        HEADER_FILE_META,
+        HeaderValue::from_str(&encode_file_meta_header(&meta)).unwrap(),
+    );
+    headers.insert(HEADER_COMPRESS, HeaderValue::from_static("zrip"));
+    headers.insert(HEADER_FINAL, HeaderValue::from_static("1"));
+
+    let resp = app
+        .oneshot(request("POST", "/file/zeros20m.bin", headers, Body::from(compressed)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+}

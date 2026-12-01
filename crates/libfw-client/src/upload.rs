@@ -6,11 +6,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use wasm_bindgen::JsValue;
-use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::JsFuture;
 
+use futures::stream::FuturesUnordered;
 use futures::StreamExt;
-use libfw_core::compress::{CompressionFormat, compressor_with_level};
+use libfw_core::compress::{compressor_with_level, CompressionFormat};
 use libfw_core::metadata::encode_file_meta_header;
 use libfw_core::{
     HEADER_COMPRESS, HEADER_FILE_META, HEADER_FINAL, HEADER_OFFSET, HEADER_SESSION,
@@ -19,11 +18,14 @@ use libfw_core::{
 
 use crate::config::ClientConfig;
 use crate::error::LibfwError;
-use crate::http::{auth_headers, fetch, file_url, read_all, request, xhr_post, XhrBody};
+use crate::http::{
+    auth_headers, fetch, file_url, read_all, register_abort, request, response_retry_after_ms,
+    sleep_ms, xhr_post, XhrBody,
+};
 use crate::js::Callbacks;
-use crate::plan::{chunk_bounds, total_bytes, FileEntry};
+use crate::plan::{chunk_bounds, is_fully_covered, total_bytes, FileEntry};
 use crate::state::{Semaphore, TaskControl};
-use crate::tune::{LEVEL_SAMPLE_SIZE, TuneEvent, TuneHandle, now_ms};
+use crate::tune::{now_ms, wall_clock_ms, TuneEvent, TuneHandle, LEVEL_SAMPLE_SIZE};
 
 /// Feed one tuning sample and apply any emitted event (semaphore resize).
 pub(crate) fn tune_tick(
@@ -33,11 +35,10 @@ pub(crate) fn tune_tick(
     rtt_ms: Option<f64>,
     error: bool,
 ) -> Option<TuneEvent> {
-    let event = tune.borrow_mut().tick(now_ms(), done_bytes, rtt_ms, error);
+    let event = tune
+        .borrow_mut()
+        .tick_at(now_ms(), wall_clock_ms(), done_bytes, rtt_ms, error);
     if let Some(ev) = &event {
-        // The pool covers `concurrency × window`, so a window raise unblocks
-        // the extra block POSTs immediately instead of waiting for the
-        // concurrency dimension to ramp (the advertised minimum is 1).
         control.set_max_parallel(ev.params.request_budget());
     }
     event
@@ -45,39 +46,17 @@ pub(crate) fn tune_tick(
 
 /// Derive a round-trip latency from one completed chunk request.
 ///
-/// XHR exposes no time-to-first-byte, so the only upload-side signal is the
-/// whole request's wall clock. Subtracting the transfer time implied by the
-/// link's current throughput leaves the part that is latency (connect + TTFB
-/// + response). A request that finished faster than its own transfer estimate
-/// is all latency; a nonsensical sample is dropped rather than fed to the
-/// engine.
+/// Subtracts the estimated transfer time (`len / bytes_per_ms`) from the total
+/// request duration. Returns `None` when throughput (`mbps`) is not yet known
+/// so a full-chunk transfer duration cannot poison `rtt_baseline`.
 fn rtt_from_request(request_ms: f64, len: u64, mbps: f64) -> Option<f64> {
-    if !request_ms.is_finite() || request_ms <= 0.0 {
+    if !request_ms.is_finite() || request_ms <= 0.0 || !mbps.is_finite() || mbps <= 0.0 {
         return None;
     }
-    // bytes/ms for a throughput expressed in megabits per second.
-    let bytes_per_ms = if mbps > 0.0 { mbps * 1e6 / 8.0 / 1_000.0 } else { 0.0 };
-    if bytes_per_ms <= 0.0 {
-        return Some(request_ms);
-    }
+    let bytes_per_ms = mbps * 1e6 / 8.0 / 1_000.0;
     let transfer_ms = len as f64 / bytes_per_ms;
     let latency = request_ms - transfer_ms;
     (latency > 0.0).then_some(latency)
-}
-
-/// Sleep for `ms` milliseconds on the JS event loop (shared with download).
-pub(crate) async fn sleep_ms(ms: u32) {
-    if ms == 0 {
-        return;
-    }
-    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-        // No window (non-browser host): degrade to returning immediately
-        // instead of panicking — the backoff is merely less patient.
-        let Some(window) = web_sys::window() else { return };
-        let f: &js_sys::Function = resolve.unchecked_ref();
-        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(f, ms as i32);
-    });
-    let _ = JsFuture::from(promise).await;
 }
 
 /// POST a single chunk (or the commit request) for a file.
@@ -111,9 +90,9 @@ async fn post_chunk(
     final_chunk: bool,
     session: &str,
     semaphore: &Semaphore,
+    control: &TaskControl,
     on_progress: Option<Rc<dyn Fn(u64, u64)>>,
-) -> Result<f64, LibfwError> {
-    // Header pairs for the XHR upload path (XHR cannot consume a `Headers`).
+) -> Result<f64, (LibfwError, Option<u32>)> {
     let mut headers: Vec<(String, String)> = vec![
         ("Authorization".to_string(), format!("Bearer {token}")),
         (
@@ -126,108 +105,111 @@ async fn post_chunk(
     if !session.is_empty() {
         headers.push((HEADER_SESSION.to_string(), session.to_string()));
     }
-    // Only advertise zrip when there is a body to compress (the commit
-    // request carries an empty body and is always identity).
     if compress && body_len > 0 {
         headers.push((HEADER_COMPRESS.to_string(), "zrip".to_string()));
     }
-    // Mark the final chunk so the server can verify the committed size
-    // matches the declared `meta.size` (and reject truncated uploads).
     if final_chunk {
         headers.push((HEADER_FINAL.to_string(), "1".to_string()));
     }
 
     let url = file_url(base_url, &file.path);
-    // Hold the permit for the whole request so the global cap is respected.
     let _permit = semaphore.acquire().await;
-    // XHR-based upload with a NO-PROGRESS timeout: `fetch` cannot observe
-    // upload progress, so a slow-but-active upload on a low-bandwidth link
-    // (e.g. through a CF tunnel) would be killed by a wall clock. The XHR
-    // path only aborts when nothing has moved for `timeout_ms`; the optional
-    // `on_progress` callback turns the wire ticks into real-time progress.
-    let promise = xhr_post(&url, &headers, body, timeout_ms, on_progress)?;
-    // Wall-clock duration of the request. XHR exposes no TTFB, so this is the
-    // only latency signal the upload path has; `send_block` subtracts
-    // the estimated transfer time to recover an RTT for the tuning engine.
     let started = now_ms();
-    let status = JsFuture::from(promise)
+    let resp = xhr_post(&url, &headers, body, timeout_ms, control, on_progress)
         .await
-        .map_err(|e| LibfwError::Network(format!("upload request failed: {e:?}")))?
-        .as_f64()
-        .unwrap_or(0.0) as u16;
-    if status == 201 {
+        .map_err(|e| (e, None))?;
+    if resp.status == 201 {
         Ok(now_ms() - started)
     } else {
-        Err(LibfwError::Http { status, url })
+        Err((
+            LibfwError::Http {
+                status: resp.status,
+                url,
+            },
+            resp.retry_after_ms,
+        ))
     }
 }
 
 /// A deterministic, URL-safe session id for a file version.
-///
-/// Derived from the file's ETag (size + mtime) so an interrupted upload of
-/// the *same file version* finds the same shared temp on the server and can
-/// resume. A changed file produces a different ETag → a different session →
-/// a fresh temp, which naturally invalidates stale partials. The ETag is a
-/// quoted hex digest; stripping the quotes leaves only alphanumeric hex
-/// chars, which the server allows in temp filenames.
 fn session_id_for(file: &FileEntry) -> String {
     file.to_meta().etag.trim_matches('"').to_string()
 }
 
-/// Probe the server for the byte ranges already received for `session`.
-///
-/// Returns `Ok(Some(ranges))` when the server understood the probe (it
-/// replies with `{"ranges": [[start, end], ...]}`). Returns `Ok(None)` when
-/// the response has no `ranges` field — a server that ignores the probe header
-/// and simply echoes the file meta; the caller then treats the session as
-/// empty (a full re-send, which is correct thanks to idempotent positional
-/// writes).
+/// Probe the server for the byte ranges already received for `session`,
+/// retrying transient failures with jittered backoff.
 async fn probe_session(
     base_url: &str,
     token: &str,
     file: &FileEntry,
     session: &str,
-    timeout_ms: u32,
+    control: &TaskControl,
+    config: &ClientConfig,
 ) -> Result<Option<Vec<(u64, u64)>>, LibfwError> {
-    let headers = auth_headers(token, false, None)?;
-    headers
-        .set(HEADER_OFFSET, "0")
-        .map_err(|e| LibfwError::Js(format!("set offset header failed: {e:?}")))?;
-    headers
-        .set(HEADER_FILE_META, &encode_file_meta_header(&file.to_meta()))
-        .map_err(|e| LibfwError::Js(format!("set meta header failed: {e:?}")))?;
-    headers
-        .set(HEADER_SESSION, session)
-        .map_err(|e| LibfwError::Js(format!("set session header failed: {e:?}")))?;
-    headers
-        .set(HEADER_SESSION_STATUS, "1")
-        .map_err(|e| LibfwError::Js(format!("set session-status header failed: {e:?}")))?;
-
     let url = file_url(base_url, &file.path);
-    let (req, ctrl) = request(&url, "POST", &headers, None)?;
-    let resp = fetch(&req, timeout_ms, &ctrl).await?;
-    let status = resp.status();
-    if status != 200 && status != 201 {
-        return Err(LibfwError::Http { status, url });
+    let mut attempts = 0u32;
+    loop {
+        control.wait_ready().await?;
+        control.check()?;
+        let headers = auth_headers(token, false, None)?;
+        headers
+            .set(HEADER_OFFSET, "0")
+            .map_err(|e| LibfwError::Js(format!("set offset header failed: {e:?}")))?;
+        headers
+            .set(HEADER_FILE_META, &encode_file_meta_header(&file.to_meta()))
+            .map_err(|e| LibfwError::Js(format!("set meta header failed: {e:?}")))?;
+        headers
+            .set(HEADER_SESSION, session)
+            .map_err(|e| LibfwError::Js(format!("set session header failed: {e:?}")))?;
+        headers
+            .set(HEADER_SESSION_STATUS, "1")
+            .map_err(|e| LibfwError::Js(format!("set session-status header failed: {e:?}")))?;
+
+        let (req, ctrl) = request(&url, "POST", &headers, None)?;
+        let _guard = register_abort(control, &ctrl);
+        let res = async {
+            let resp = fetch(&req, config.timeout_ms, &ctrl)
+                .await
+                .map_err(|e| (e, None))?;
+            let status = resp.status();
+            if status != 200 && status != 201 {
+                let ra = response_retry_after_ms(&resp);
+                return Err((LibfwError::Http { status, url: url.clone() }, ra));
+            }
+            let body = read_all(&resp, config.timeout_ms, &ctrl)
+                .await
+                .map_err(|e| (e, None))?;
+            #[derive(serde::Deserialize)]
+            struct Ranges {
+                #[serde(default)]
+                ranges: Vec<[u64; 2]>,
+            }
+            let parsed: Ranges = serde_json::from_slice(&body)
+                .map_err(|e| (LibfwError::Protocol(format!("bad session-status JSON: {e}")), None))?;
+            Ok(Some(
+                parsed
+                    .ranges
+                    .into_iter()
+                    .map(|[s, e]| (s, e.max(s)))
+                    .collect(),
+            ))
+        }
+        .await;
+        match res {
+            Ok(ranges) => return Ok(ranges),
+            Err((e, retry_after)) => {
+                if control.is_cancelled() {
+                    return Err(LibfwError::Cancelled);
+                }
+                if !e.is_retryable() || attempts >= config.max_retries {
+                    return Err(e);
+                }
+                let delay = config.retry_delay_ms(attempts, retry_after);
+                attempts += 1;
+                sleep_ms(delay).await;
+            }
+        }
     }
-    let body = read_all(&resp, timeout_ms, &ctrl).await?;
-    #[derive(serde::Deserialize)]
-    struct Ranges {
-        #[serde(default)]
-        ranges: Vec<[u64; 2]>,
-    }
-    let parsed: Ranges = serde_json::from_slice(&body)
-        .map_err(|e| LibfwError::Protocol(format!("bad session-status JSON: {e}")))?;
-    // Empty `ranges` could mean either "nothing received yet" (legit) or a
-    // server that echoed meta without a range list; in both cases the
-    // caller treats it as "nothing received", which is safe.
-    Ok(Some(
-        parsed
-            .ranges
-            .into_iter()
-            .map(|[s, e]| (s, e.max(s)))
-            .collect(),
-    ))
 }
 
 /// The sub-ranges of a whole file (aligned to `chunk_size` boundaries) not
@@ -356,20 +338,12 @@ async fn prepare_block(
     let len = end - start;
     // Two ways to get this chunk's bytes onto the wire:
     //
-    // * `compress: true` needs them in WASM anyway, so read them (one copy in)
-    //   and build the zstd frames there.
-    // * `compress: false` sends the chunk verbatim, so ask JS for a `Blob`
-    //   view of that range instead: the browser streams it straight from the
-    //   file, and no byte ever enters JS memory or WASM. That removes three
-    //   copies per byte and is measurably faster on the wire (8 MiB bodies:
-    //   ~46 MiB/s as a `Blob` vs ~22 MiB/s as a `Uint8Array`).
+    // * `compress: true` reads the bytes into WASM and encodes zstd frames.
+    // * `compress: false` asks JS for a `Blob` slice so the browser streams
+    //   directly from the file without copying into JS or WASM memory.
     //
-    // Both paths validate the byte count before sending: a short read must fail
-    // loudly instead of uploading a hole the server would later reject.
-    //
-    // The pass-through needs the host's `readFileBlob` callback; a custom host
-    // that only implements the documented `readFile` keeps working, it just
-    // pays for the copies.
+    // Both paths validate the byte count before sending. Hosts that only
+    // implement `readFile` (without `readFileBlob`) fall back to reading bytes.
     let pass_through: Option<web_sys::Blob> = if compress || !callbacks.has("readFileBlob") {
         None
     } else {
@@ -487,52 +461,43 @@ async fn send_block(
             false,
             session,
             control.semaphore(),
+            control,
             on_progress.clone(),
         )
         .await
         {
-            // Duration of the successful attempt (set exactly once, below).
             Ok(ms) => {
+                // Reconcile wire progress before feeding the tuning engine so
+                // `control.done_bytes()` includes this block's full length.
+                let counted = last_loaded.get().min(len);
+                if counted < len {
+                    control.add_progress(len - counted);
+                }
+                control.report_progress_if(callbacks)?;
                 if tune.borrow().enabled() {
                     let mbps = tune.borrow().stats().mbps;
                     let rtt = rtt_from_request(ms, len, mbps);
                     tune_tick(tune, control, control.done_bytes(), rtt, false);
                 }
-                break;
+                return Ok(len);
             }
-            Err(e) => {
-                if attempts >= config.max_retries {
+            Err((e, retry_after)) => {
+                if control.is_cancelled() {
+                    return Err(LibfwError::Cancelled);
+                }
+                if !e.is_retryable() || attempts >= config.max_retries {
                     return Err(e);
                 }
+                let delay = config.retry_delay_ms(attempts, retry_after);
                 attempts += 1;
                 callbacks.log(&format!(
                     "retrying chunk {start}..{end} of `{}` (attempt {attempts}): {e}",
                     file.path
                 ));
-                sleep_ms(config.backoff_ms(attempts)).await;
+                sleep_ms(delay).await;
             }
         }
     }
-
-    // Reconcile: XHR fires its last progress event slightly before the
-    // request settles, so count the (usually tiny) uncounted tail — unless
-    // the wire already counted the whole payload.
-    let counted = last_loaded.get().min(len);
-    if counted < len {
-        control.add_progress(len - counted);
-    }
-    // Report smooth intermediate progress during a long single-file upload
-    // (throttled to whole-percent boundaries so a 200 MB file doesn't sit at
-    // 0% until it jumps to 100%).
-    control.report_progress_if(callbacks)?;
-    // Feed the tuning engine once per block: block-level samples are what let
-    // an upload ramp (and eventually settle + cache) at all — a single tick
-    // per completed file never closes two 1-second windows.
-    // XHR cannot expose TTFB, so there is no RTT sample on this path.
-    if tune.borrow().enabled() {
-        tune_tick(tune, control, control.done_bytes(), None, false);
-    }
-    Ok(len)
 }
 
 /// How many blocks the scheduler keeps prepared **beyond** the send window.
@@ -555,7 +520,7 @@ pub(crate) fn prepare_ahead(chunk_size: u64) -> usize {
     (PREPARE_AHEAD_BUDGET / chunk_size).min(MAX_PREPARE_AHEAD as u64) as usize
 }
 
-/// Send the final `x-libfw-final` commit request, with retry + backoff.
+/// Send the final `x-libfw-final` commit request, retrying transient failures.
 async fn commit_upload(
     base_url: &str,
     token: &str,
@@ -581,21 +546,26 @@ async fn commit_upload(
             true,
             session,
             control.semaphore(),
+            control,
             None, // the commit request carries no body, so no wire progress
         )
         .await
         {
             Ok(_) => return Ok(()),
-            Err(e) => {
-                if attempts >= config.max_retries {
+            Err((e, retry_after)) => {
+                if control.is_cancelled() {
+                    return Err(LibfwError::Cancelled);
+                }
+                if !e.is_retryable() || attempts >= config.max_retries {
                     return Err(e);
                 }
+                let delay = config.retry_delay_ms(attempts, retry_after);
                 attempts += 1;
                 callbacks.log(&format!(
                     "retrying commit for `{}` (attempt {attempts}): {e}",
                     file.path
                 ));
-                sleep_ms(config.backoff_ms(attempts)).await;
+                sleep_ms(delay).await;
             }
         }
     }
@@ -650,7 +620,8 @@ async fn upload_session_resumable(
     // interrupted attempt) are seeded into progress so a resume reflects the
     // true fraction. They are NOT counted in the returned `uploaded` figure,
     // which reports only what THIS session retained.
-    let mut received = probe_session(base_url, token, file, &session, config.timeout_ms).await?
+    let mut received = probe_session(base_url, token, file, &session, control, config)
+        .await?
         .unwrap_or_default();
     let initial_covered = covered_bytes(&received).min(file.size);
     if initial_covered > 0 {
@@ -670,41 +641,31 @@ async fn upload_session_resumable(
         control.wait_ready().await?;
         control.check()?;
 
-        // Live parameter reads: the tuning engine may have raised/lowered the
-        // chunk size since the last round (both the chunk size and the window
-        // are re-read per batch in the send loop below).
-        let chunk_size = tune.borrow().params().chunk_size.max(1);
-
         // 1. Server is the source of truth for what it already holds. Round
-        //    0 reuses the initial probe result — we never probe twice before
-        //    the first send — and later rounds ask afresh.
+        //    0 reuses the initial probe result; later rounds re-probe.
         if rounds > 0 {
-            received = probe_session(base_url, token, file, &session, config.timeout_ms).await?
+            received = probe_session(base_url, token, file, &session, control, config)
+                .await?
                 .unwrap_or_default();
         }
-        let missing = aligned_missing(file, chunk_size, &received);
 
-        // 2. Everything already present → commit directly (a resume whose
-        //    partial covers the whole file, or a converged retry). A commit
-        //    failure (e.g. a size mismatch from a racing write) does NOT fail
-        //    the task: we loop back, re-probe and re-fill the gaps, then
-        //    retry the commit.
-        if missing.is_empty() {
+        // 2. Everything already present → commit directly (zero-allocation check).
+        if is_fully_covered(file.size, &received) {
             match commit_upload(base_url, token, file, callbacks, control, config, &session)
                 .await
             {
                 Ok(()) => {
-                    // Feed the tuning engine BEFORE breaking: the success
-                    // `break`s below skip the end-of-loop tick, so without
-                    // an explicit tick here uploads would never contribute a
-                    // measurement and the engine would stay at the caps
-                    // minimums forever (no ramp, no events).
                     if tune.borrow().enabled() {
                         tune_tick(tune, control, control.done_bytes(), None, false);
                     }
                     break file.size.saturating_sub(initial_covered);
                 }
                 Err(e) => {
+                    if control.is_cancelled()
+                        || matches!(e, LibfwError::Http { status: 401 | 403 | 404 | 413 | 426, .. })
+                    {
+                        return Err(e);
+                    }
                     if rounds >= config.max_retries {
                         return Err(e);
                     }
@@ -719,31 +680,11 @@ async fn upload_session_resumable(
             }
         }
 
-        // 3. Re-send ONLY the missing blocks, concurrently (out of order)
-        //    with a bounded per-file window — independent of (and typically
-        //    larger than) the cross-file `concurrency`, so one file keeps
-        //    enough chunks in flight to fill the bandwidth-delay product on
-        //    high-latency links. Per-block failures are collected, not fatal:
-        //    each block's 201 response is its ack, and a rejected ack only
-        //    retries that block.
-        //
-        //    The file is walked with a cursor and a continuous pump, NOT batch
-        //    by batch. A batch (`buffer_unordered(window)` over exactly `window`
-        //    blocks) cannot refill: the stream holds `window` items, so when one
-        //    finishes there is nothing left to pull and the slot stays empty
-        //    until the whole batch drains. Measured on a 2-block window with
-        //    unevenly sized blocks: a block finishing while its peer was still
-        //    in flight left the slot empty for 58 ms on average — 30% of the
-        //    window lost — because the next pair could only start once the slow
-        //    one finished. Here a freed slot is refilled on the spot.
-        //
-        //    Two things keep the pump honest across a ramp:
-        //    * the window and chunk size are re-read on every iteration, so a
-        //      ramp that grew mid-file applies to the bytes still to send
-        //      (slicing the whole round up front froze a long upload at its
-        //      starting size);
-        //    * `send_gate` is resized to the new window, so growth lets the
-        //      waiting pre-started blocks go out immediately.
+        // 3. Re-send only the missing blocks concurrently with a continuous
+        //    `FuturesUnordered` pump so freed slots refill immediately.
+        //    Window and chunk size are re-read on every iteration and
+        //    `send_gate` is resized dynamically so mid-file ramps apply
+        //    immediately.
         let mut cursor = 0u64;
         let mut round_errors = 0u32;
         // Gaps decided but not yet started. One slice can straddle a covered
@@ -831,22 +772,18 @@ async fn upload_session_resumable(
                 break file.size.saturating_sub(initial_covered);
             }
             Err(e) => {
+                if control.is_cancelled()
+                    || matches!(e, LibfwError::Http { status: 401 | 403 | 404 | 413 | 426, .. })
+                {
+                    return Err(e);
+                }
                 rounds += 1;
                 if rounds > config.max_retries {
-                    // Bounded: one final probe decides whether we truly did
-                    // not converge (surface the first underlying error) or
-                    // merely hit a transient commit rejection (converged → one
-                    // last commit). Mirrors tus's give-up after repeated HEADs.
-                    let received = probe_session(
-                        base_url,
-                        token,
-                        file,
-                        &session,
-                        config.timeout_ms,
-                    )
-                    .await?
-                    .unwrap_or_default();
-                    if aligned_missing(file, chunk_size, &received).is_empty() {
+                    let received =
+                        probe_session(base_url, token, file, &session, control, config)
+                            .await?
+                            .unwrap_or_default();
+                    if is_fully_covered(file.size, &received) {
                         commit_upload(base_url, token, file, callbacks, control, config, &session)
                             .await?;
                         break file.size.saturating_sub(initial_covered);
@@ -890,7 +827,7 @@ async fn upload_session_resumable(
 /// return overlapping ranges; summing raw lengths would over-count (and in
 /// turn over-seed progress / under-report the returned `uploaded` figure).
 /// Merge first so the result is the true covered extent.
-fn covered_bytes(received: &[(u64, u64)]) -> u64 {
+pub(crate) fn covered_bytes(received: &[(u64, u64)]) -> u64 {
     let mut ranges: Vec<(u64, u64)> = received
         .iter()
         .map(|&(s, e)| (s.min(e), s.max(e)))
@@ -1015,24 +952,32 @@ pub async fn upload(
         (false, caps.compression.zrip_levels.default)
     };
 
-    let mut stream = futures::stream::iter(files.into_iter().map(|file| {
-        let base_url = base_url.to_string();
-        let token = token.to_string();
-        let callbacks = callbacks.clone();
-        let control = control.clone();
-        let config = config.clone();
-        let tune = tune.clone();
-        async move {
-            upload_file(
-                &base_url, &token, &file, &callbacks, &control, &config, &tune, compress, level,
-            )
-            .await
-        }
-    }))
-    .buffer_unordered(tune.borrow().params().concurrency);
-
+    // Dynamic pump: re-reads `tune.borrow().params().concurrency` on every
+    // iteration so mid-transfer concurrency ramps take effect immediately.
+    let mut pending = files.into_iter();
+    let mut in_flight = FuturesUnordered::new();
     let mut done = 0u64;
-    while let Some(result) = stream.next().await {
+
+    loop {
+        let limit = tune.borrow().params().concurrency.max(1);
+        while in_flight.len() < limit {
+            let Some(file) = pending.next() else { break };
+            let base_url = base_url.to_string();
+            let token = token.to_string();
+            let callbacks = callbacks.clone();
+            let control = control.clone();
+            let config = config.clone();
+            let tune = tune.clone();
+            in_flight.push(async move {
+                upload_file(
+                    &base_url, &token, &file, &callbacks, &control, &config, &tune, compress, level,
+                )
+                .await
+            });
+        }
+        let Some(result) = in_flight.next().await else {
+            break;
+        };
         match result {
             Ok(bytes) => done = done.saturating_add(bytes),
             Err(e) => {
@@ -1042,9 +987,6 @@ pub async fn upload(
                 return Err(e);
             }
         }
-        // Single source of truth for progress is the shared control block.
-        // Clamp the done figure so a rare gap-fill re-send (which re-counts a
-        // few bytes) can never show a bar past 100%.
         let total = control.total_bytes();
         let reported_done = if total == 0 {
             control.done_bytes()

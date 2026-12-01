@@ -6,7 +6,7 @@ libfw 客户端（浏览器 SDK 或原生 Rust）与服务端之间的完整线�
 - 协议版本：`libfw/1`（`x-libfw-protocol`）
 - 基础内容类型：`application/octet-stream`
 - URL 中的路径是**规范相对路径**（`dir/sub/file.txt`）；开头的 `/`、`..`、
-  `.` 段与 NUL 字节都会被拒绝。
+  `.` 段、反斜杠（`\`）、Windows 盘符前缀（如 `C:`）与 NUL 字节都会被拒绝。
 - 服务端安装 `PathCodec` 时，路径可以是*影子路径*，见
   [服务端集成](./server-integration.zh-CN.md#路径转换影子路径)。
 
@@ -21,8 +21,10 @@ libfw 客户端（浏览器 SDK 或原生 Rust）与服务端之间的完整线�
 | `GET` | `/dir/{*path}` | 目录列表（JSON） |
 | `GET` | `/capabilities` | 能力声明（**公开**） |
 
-除 `/capabilities` 外，所有路由都要求 `Authorization: Bearer <token>`。
-头缺失或格式错误返回 `401`，策略拒绝返回 `403`。
+除 `/capabilities` 外，所有路由都要求 `Authorization: Bearer <token>`
+（`Bearer` 方案名大小写不敏感，拒绝空 token）。头缺失、格式错误、无效或过期
+返回 `401 Unauthorized` 并附带 `WWW-Authenticate: Bearer`；策略拒绝返回
+`403 Forbidden`。
 
 所有路由都会经过协议版本中间件：若请求携带不兼容的 `x-libfw-protocol`，
 服务端返回 `426 Upgrade Required`，而不是静默地按错误语义处理。不带该头的
@@ -36,18 +38,22 @@ libfw 客户端（浏览器 SDK 或原生 Rust）与服务端之间的完整线�
 | `x-libfw-protocol` | → | `libfw/1` 版本握手 |
 | `Range` | → | `bytes=start-end` 或 `bytes=-suffix` |
 | `If-Range` | → | ETag；不匹配时服务端忽略 `Range`，返回 `200` + 完整内容 |
-| `If-None-Match` | → | ETag；匹配时返回 `304` |
-| `Accept-Encoding` | → | `zrip` 表示请求压缩下载 |
+| `If-None-Match` | → | ETag；匹配时返回 `304`（含 `ETag` 与 `Vary`） |
+| `x-libfw-accept-compress` | → | `zrip` 表示请求压缩下载（浏览器客户端使用，因 Fetch 禁止设置 `Accept-Encoding`） |
+| `Accept-Encoding` | → | `x-libfw-accept-compress` 缺失时的压缩协商回退（匹配显式 `zrip` 且 `q > 0`） |
 | `x-libfw-compress` | ↔ | `zrip` / `identity`；下载响应中表示实际所用格式 |
 | `x-libfw-compress-level` | ↔ | 请求的 zrip 级别；响应回显实际使用的级别 |
 | `x-libfw-file-meta` | → | 上传用的 base64(JSON `FileMeta`) |
 | `x-libfw-offset` | → | 本上传分块的绝对字节偏移 |
-| `x-libfw-session` | → | 单文件上传会话 id |
+| `x-libfw-session` | → | 单文件上传会话 id（最长 128 字符，超出返回 `400`） |
 | `x-libfw-session-status` | → | `1` 时把请求变成续传探测（不写入 body） |
 | `x-libfw-final` | → | `1` 表示这是提交请求 |
 | `ETag` | ← | 不透明版本标识（由 size + mtime 派生） |
 | `Content-Range` | ← | `206` 时为 `bytes start-end/total`，`416` 时为 `bytes */total` |
 | `Accept-Ranges` | ← | 恒为 `bytes` |
+| `Vary` | ← | `Accept-Encoding, x-libfw-accept-compress`（协商级别时包含 `x-libfw-compress-level`） |
+| `Cache-Control` | ← | 压缩下载响应中设为 `no-transform` |
+| `WWW-Authenticate` | ← | `401 Unauthorized` 响应中设为 `Bearer` |
 
 ### `FileMeta`（`x-libfw-file-meta`）
 
@@ -82,7 +88,8 @@ x-libfw-compress: identity
 ```
 
 协商压缩后，响应体是一串 zrip（zstd）帧，此时不发送 `Content-Length`
-（压缩后大小无法预先得知）；响应会给出 `x-libfw-compress: zrip` 与实际级别。
+（压缩后大小无法预先得知）；响应会给出 `x-libfw-compress: zrip`、实际级别、
+`Cache-Control: no-transform` 与 `Vary`。
 
 ### 范围下载
 
@@ -90,7 +97,7 @@ x-libfw-compress: identity
 GET /file/docs/plan.pdf HTTP/1.1
 Range: bytes=0-262143
 If-Range: "1048576-1710000000"
-Accept-Encoding: zrip
+x-libfw-accept-compress: zrip
 x-libfw-compress-level: 1
 ```
 
@@ -100,16 +107,21 @@ Content-Range: bytes 0-262143/1048576
 ETag: "1048576-1710000000"
 x-libfw-compress: zrip
 x-libfw-compress-level: 1
+Cache-Control: no-transform
+Vary: Accept-Encoding, x-libfw-accept-compress, x-libfw-compress-level
 ```
 
 规则：
 
 - `Range` 针对**未压缩**的文件偏移；每个请求区间独立压缩。
+- 压缩协商优先读取 `x-libfw-accept-compress`，缺失时回退到 `Accept-Encoding`
+  （匹配显式 `zrip` 且 `q > 0`）。浏览器客户端使用 `x-libfw-accept-compress: zrip`，
+  因为 Fetch API 禁止脚本设置 `Accept-Encoding`。
 - `If-Range` 与当前 ETag 不匹配 → 忽略区间，返回 `200` + 完整内容。
 - 不可满足的区间（start ≥ size、`bytes=-0`）→ `416`，带
   `Content-Range: bytes */<total>`，无 body。对客户端而言这表示续传偏移已
   失效，应从 0 重新开始。
-- `If-None-Match` 匹配 → `304`，无 body。
+- `If-None-Match` 匹配 → `304`，附带 `ETag` 与 `Vary`，无 body。
 - 目录对 `HEAD`/`GET` 返回 `404`；目录内容请用列表路由。
 
 ### 压缩级别
@@ -217,9 +229,10 @@ HTTP/1.1 201 Created
 
 ### 会话 id
 
-`x-libfw-session` 应当对**同一个文件版本**保持稳定，这样刷新后的页面才能找回
-同一个会话。两个客户端都使用文件 ETag（size + mtime）去掉引号，例如
-`67108864-1710000000`。两次尝试之间文件被编辑过就会得到新 id，从而开始新会话。
+`x-libfw-session` 最长 128 字符（超出返回 `400`），且应对**同一个文件版本**
+保持稳定，这样刷新后的页面才能找回同一个会话。两个客户端都使用文件 ETag
+（size + mtime）去掉引号，例如 `67108864-1710000000`。两次尝试之间文件被
+编辑过就会得到新 id，从而开始新会话。
 
 ## 目录列表
 
@@ -273,6 +286,8 @@ Authorization: Bearer <token>
 - **区间是 `min..=max` 加 `default`。** 反向区间必须视为"使用默认值"
   （`IntRange::clamp` 与 `ZripLevels::clamp_level` 都这样处理）。
 - **该接口无鉴权**，因此载荷中绝不能包含租户或用户数据。
+
+客户端如何基于这些区间进行自适应调优见 [docs/tuning.zh-CN.md](./tuning.zh-CN.md)。
 
 ## 状态码
 
@@ -344,3 +359,7 @@ curl -sS -X POST "$BASE/file/dir/b.txt" \
   请在前面放支持 QUIC 的反向代理或负载均衡器。
 - **压缩按 body 进行。** 请求与响应各自独立压缩；zrip 帧约 64 KiB，因此无论
   文件多大，内存占用都保持恒定。
+- **CORS（跨域浏览器客户端）。** 需放行请求头 `Authorization`、`Range`、
+  `If-Range`、`If-None-Match` 与 `x-libfw-*`（含 `x-libfw-accept-compress`），
+  并暴露响应头 `ETag`、`Content-Range`、`Content-Length`、`Accept-Ranges`、
+  `x-libfw-compress` 与 `x-libfw-compress-level`。

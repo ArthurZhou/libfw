@@ -33,6 +33,7 @@ zrip.workspace = true
 # Keep the web-sys surface minimal and explicit.
 web-sys = { workspace = true, features = [
     "Window",
+    "Performance",
     "Storage",
     "AbortController",
     "AbortSignal",

@@ -116,7 +116,7 @@ into `./out` writes `./out/tree/...`; uploading `./src` to `backup` writes
 | `max_retries` | 3 | retries per chunk/file |
 | `base_retry_delay_ms` | 500 | initial exponential backoff |
 | `max_retry_delay_ms` | 30 000 | backoff ceiling |
-| `timeout_ms` | 60 000 | per-request stall timeout (not a whole-transfer deadline) |
+| `timeout_ms` | 60 000 | per-request connect/read/chunk timeout (`0` disables) |
 | `auto_tune` | `false` | enable the adaptive ramp |
 | `tune_ttl_ms` | 1 h | no effect natively (in-memory only, see below) |
 
@@ -219,32 +219,19 @@ uploads leave a resumable server temp.
 
 ## Adaptive tuning
 
-With `auto_tune: true` the client fetches `/capabilities`, starts at the
-advertised minimums, and ramps:
+With `auto_tune: true`, the client fetches `/capabilities` and dynamically
+adjusts the per-file window, cross-file concurrency, and `chunk_size` using
+real transfer measurements. See [docs/tuning.md](./tuning.md) for the full
+algorithm, concurrency budget, and compression policy.
 
-1. per-file window,
-2. cross-file concurrency,
+Native state lifetime:
 
-using 1-second EWMA RTT/throughput windows. The chunk size is **not**
-ramped: it follows the measured throughput (~400 ms of it, rounded down to
-64 KiB and clamped into the advertised range plus hard client caps), and a
-fresh ramp starts from the configured `chunk_size` rather than the advertised
-minimum — a chunk is the unit of per-request overhead, so starting at 256 KiB
-means thousands of round trips for bytes a few big requests could carry. The
-zrip level is a client policy from `compress_level`, never a ramp dimension.
-Errors halve the parameters (`degraded`), which then hold for two stable
-windows before settling.
-
-State lifetime:
-
-- **In memory**, for the lifetime of the client. A settle is reused by later
-  transfers of the same client (a folder of files does not re-ramp per file)
-  and dropped when a transfer fails.
-- **Not persisted.** A new process re-measures the link. `tune_ttl_ms` has
-  no effect here; the browser engine is the one that caches in
-  `localStorage`.
-- A server without `/capabilities` switches tuning off and uses the static
-  configuration.
+- **In memory**, shared across all transfers on the same `NativeClient`
+  instance and reset on transfer failure.
+- **Not persisted.** A new process re-measures the link; `tune_ttl_ms` is
+  ignored natively (only the browser SDK caches in `localStorage`).
+- A server without `/capabilities` disables tuning and falls back to the
+  static configuration.
 
 Read the live state:
 
@@ -256,9 +243,6 @@ if let Some(status) = client.tune_status() {
 }
 # }
 ```
-
-Very short transfers may end before a 1-second window closes, leaving
-`ramping` at the advertised minimums. That is expected.
 
 ## Errors
 
@@ -294,11 +278,11 @@ let _ = tokio::try_join!(a, b)?;
 # }
 ```
 
-One client = one `reqwest` connection pool + one tuning engine. The pool is
-sized from `concurrency`, so the same knob bounds total network parallelism.
-`download_folder` / `upload_files` already parallelize internally with that
-budget; use `Arc<NativeClient>` rather than one client per file to keep the
-pool and the tuning state shared.
+One client = one `reqwest` connection pool + one tuning engine. The total
+in-flight HTTP request budget is
+`concurrency × max(upload_window, download_window)`. `download_folder` and
+`upload_files` parallelize internally within that budget; share an
+`Arc<NativeClient>` across tasks rather than creating one client per file.
 
 ## Example CLI
 

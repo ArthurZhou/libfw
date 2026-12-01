@@ -78,7 +78,7 @@ directory picker, so they must run from a user gesture (a click handler).
 | `concurrency` | `4` | max files transferred in parallel |
 | `uploadWindow` | `8` | in-flight chunks per single-file upload |
 | `downloadWindow` | `4` | in-flight `Range` GETs per single-file download (`1` = sequential) |
-| `compress` | `true` | request/send zrip (zstd) compression — costs CPU per byte; on a link faster than the compressor (LAN, ≥30 MiB/s) `false` is several times faster, and uploads then take a zero-copy `Blob` path |
+| `compress` | `true` | negotiate zrip (zstd) compression; on high-throughput LAN links, `false` avoids per-byte CPU overhead and uses a zero-copy `Blob` upload path |
 | `compressLevel` | `'balanced'` | `'auto'` \| `'fast'` \| `'balanced'` \| `'max'` \| number; `'auto'` benchmarks uploads |
 | `chunkSize` | `2097152` (2 MiB) | shared chunk size for uploads and download ranges |
 | `maxRetries` | `3` | retries per chunk/file |
@@ -97,24 +97,19 @@ directory picker, so they must run from a user gesture (a click handler).
 
 Notes:
 
-- `concurrency` is the cross-file fan-out. The engine sizes its shared
-  in-flight request budget as `concurrency × max(uploadWindow,
-  downloadWindow)`, so raising a window actually increases parallelism (it
-  used to be capped by `concurrency` alone).
-- `chunkSize` is used by both directions and is the unit of per-request
-  overhead — a bigger chunk means fewer requests, which on a fast link beats
-  more parallelism. It is also the starting point of an `autoTune` ramp (the
-  tuner tracks the measured link from there, inside the advertised range).
-  The download path buffers in-flight chunks for reordering, so peak memory is
-  roughly `downloadWindow × chunkSize`; when `concurrency × window × chunkSize`
-  exceeds the engine budget the in-flight window shrinks first (down to two
-  requests per file), not the chunk.
-- `compressLevel` is a client *policy*, resolved against the server's
-  advertised range. `'auto'` additionally micro-benchmarks the range on a
-  real sample of the first uploaded file; downloads request the resolved
-  level from the server.
-- `tuneTtlMs` only matters with `autoTune`. It is ignored by the native
-  client.
+- `concurrency` controls cross-file fan-out. The shared in-flight request
+  budget is `concurrency × max(uploadWindow, downloadWindow)`.
+- `chunkSize` applies to both uploads and download ranges and seeds `autoTune`
+  ramps. Download reordering buffers up to `downloadWindow × chunkSize`; when
+  total in-flight bytes exceed the engine cap, the window shrinks first (down
+  to 2 requests per file) before reducing `chunkSize`. See
+  [docs/tuning.md](../docs/tuning.md) for details.
+- `compressLevel` is a client policy resolved against the server's advertised
+  range. `'auto'` micro-benchmarks the range on a sample of the first uploaded
+  file; downloads request the resolved level from the server via
+  `x-libfw-accept-compress: zrip` and `x-libfw-compress-level`.
+- `tuneTtlMs` applies only when `autoTune` is enabled (and is ignored by the
+  native Rust client).
 
 Example with a per-file virtual path:
 
@@ -182,7 +177,8 @@ across files.
 
 ## Errors
 
-Every rejection is a `LibfwError` with a stable `code`:
+Every rejection is a `LibfwError` with a stable `code` (and an optional HTTP
+`status` when `code === 'http'`):
 
 | Code | Meaning |
 | --- | --- |
@@ -266,31 +262,24 @@ are sanitized; `..` and drive-like segments are rejected.
 
 ## Adaptive tuning
 
-With `autoTune: true` the engine fetches `/capabilities`, starts at the
-advertised minimums and ramps the per-file window, then cross-file
-concurrency, from 1-second EWMA measurements. The chunk size follows the
-measured throughput (~400 ms of data, clamped into the advertised range), and a
-fresh ramp starts from the configured `chunkSize` rather than the advertised
-minimum: a chunk is the unit of per-request overhead, so starting small means
-thousands of round trips for bytes the link could have carried in a few big
-requests. The zrip level is a policy, never ramped. Errors halve the parameters
-and require two stable windows before settling.
+With `autoTune: true`, the engine fetches `/capabilities` and dynamically
+adjusts per-file windows, cross-file concurrency, and `chunkSize` from real
+transfer measurements. See [docs/tuning.md](../docs/tuning.md) for the full
+ramp algorithm and memory budgeting rules.
 
-A settle is reused by later transfers in the same client **and** cached in
-`localStorage`:
+In the browser, settled parameters are reused across transfers on the same
+client and cached in `localStorage`:
 
 - Key: `libfw.tune.v1.<upload|download>.<origin>`.
-- Tagged with the `/capabilities` hash; a changed advertisement invalidates it.
-- Expires `tuneTtlMs` after the ramp settled (not after the last reuse), so a
-  link measured long ago is re-measured even if it is used constantly.
+- Tagged with the `/capabilities` hash; any change invalidates the entry.
+- Expires `tuneTtlMs` after the ramp settled (not after last reuse).
 - Discarded on transfer failure.
-- Storage failures (private mode, quota) are swallowed: caching is an
-  optimization and never fails a transfer.
+- Storage errors (private browsing, quota) are ignored and never fail a
+  transfer.
+- Set `tuneTtlMs: 0` to disable persistence and re-ramp on every session.
 
-`tuneTtlMs: 0` disables the cache entirely, so every transfer re-ramps.
-
-A server without `/capabilities` (for example the actix example, which omits
-the route) disables tuning and the configured static values are used as-is.
+If the server does not expose `/capabilities`, tuning is disabled and the
+configured static options are used directly.
 
 ## Building the package
 

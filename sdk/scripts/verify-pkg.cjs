@@ -1,13 +1,6 @@
-// Fail-closed guard: refuses npm publish when the WASM payload is missing.
-//
-// History: libfw-client@0.4.7 shipped to npm WITHOUT pkg/ (the wasm-pack
-// build output, gitignored at /sdk/pkg) — `index.js` imports
-// `./pkg/libfw_client.js`, so the package was dead on arrival while every
-// CI step still reported green. This script makes that state impossible to
-// publish, from CI or a local terminal.
-//
-// Wired as `prepublishOnly` in package.json, so it runs before `npm publish`
-// packs the tarball.
+// Fail-closed prepublish guard: verifies that the wasm-pack build output under
+// `sdk/pkg/` is present and non-empty before `npm publish` packs the tarball.
+// Wired as `prepublishOnly` in `sdk/package.json`.
 "use strict";
 
 const fs = require("node:fs");

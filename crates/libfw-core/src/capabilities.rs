@@ -119,7 +119,8 @@ impl CompressionCaps {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Limits {
-    /// Cross-file fan-out / global in-flight request cap.
+    /// Maximum number of files transferred concurrently (total in-flight
+    /// HTTP request budget is `concurrency × max(upload_window, download_window)`).
     pub concurrency: IntRange,
     /// Per-file upload in-flight chunk window.
     pub upload_window: IntRange,

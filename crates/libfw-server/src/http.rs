@@ -74,7 +74,7 @@ fn parse_u64(s: &str) -> Result<u64, RangeParseError> {
 
 /// `bytes start-end/total` (end inclusive) for a `Content-Range` header.
 pub fn content_range_value(spec: &RangeSpec, total: u64) -> String {
-    format!("bytes {}-{}/{}", spec.start, spec.end - 1, total)
+    format!("bytes {}-{}/{}", spec.start, spec.end.saturating_sub(1), total)
 }
 
 /// `bytes */total` for a `416 Range Not Satisfiable` response.
@@ -99,12 +99,12 @@ pub fn etag_matches_if_none_match(if_none_match: &str, etag: &str) -> bool {
 /// Returns `true` when the range should be honored.
 pub fn if_range_matches(if_range: &str, etag: &str) -> bool {
     let candidate = if_range.trim();
-    if let Some(tag) = candidate.strip_prefix('"') {
-        // Strong comparison only — a `W/` If-Range never matches.
-        return tag.trim_end_matches('"') == etag.trim_matches('"');
-    }
-    // HTTP-date form: not supported here — treat as no match.
-    false
+    // Strong comparison only — requires exact quoted ETag match (no `W/`,
+    // unclosed quotes, or extra surrounding quotes).
+    candidate.len() >= 2
+        && candidate.starts_with('"')
+        && candidate.ends_with('"')
+        && candidate == etag
 }
 
 #[cfg(test)]
@@ -172,6 +172,13 @@ mod tests {
         assert!(if_range_matches("\"abc\"", "\"abc\""));
         assert!(!if_range_matches("W/\"abc\"", "\"abc\""));
         assert!(!if_range_matches("\"xyz\"", "\"abc\""));
+        assert!(!if_range_matches("\"abc", "\"abc\""));
+        assert!(!if_range_matches("\"\"\"abc\"\"\"", "\"abc\""));
         assert!(!if_range_matches("Wed, 01 Jan 2025 00:00:00 GMT", "\"abc\""));
+    }
+
+    #[test]
+    fn content_range_value_handles_zero_end_without_underflow() {
+        assert_eq!(content_range_value(&RangeSpec::new(0, 0), 0), "bytes 0-0/0");
     }
 }

@@ -35,15 +35,22 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::http::header::CACHE_CONTROL;
-use axum::http::HeaderValue;
+use axum::http::header::{
+    ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    IF_NONE_MATCH, IF_RANGE, RANGE, VARY,
+};
+use axum::http::{HeaderName, HeaderValue, Method};
 use axum::response::Html;
 use axum::routing::get;
 use axum::Json;
 use libfw_core::auth::{AuthError, PathValidator, TokenVerifier};
 use libfw_core::claims::{Permission, TokenClaims};
-use libfw_server::{router, EncryptedPathCodec, FsStorage, ServerState};
-use tower_http::cors::CorsLayer;
+use libfw_server::{
+    router, EncryptedPathCodec, FsStorage, ServerState, HEADER_ACCEPT_COMPRESS, HEADER_COMPRESS,
+    HEADER_COMPRESS_LEVEL, HEADER_FILE_META, HEADER_FINAL, HEADER_OFFSET, HEADER_SESSION,
+    HEADER_SESSION_STATUS,
+};
+use tower_http::cors::{Any, CorsLayer};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::services::ServeDir;
 
@@ -67,12 +74,6 @@ impl TokenVerifier for DevTokenVerifier {
             Err(AuthError::Invalid("unknown token".into()))
         }
     }
-}
-
-/// Per-process info exposed by the `/health` endpoint.
-#[derive(Clone)]
-struct Health {
-    storage_root: PathBuf,
 }
 
 /// The embedded web UI (see `index.html`).
@@ -143,6 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(dir) = std::env::var_os("LIBFW_TEMP_DIR") {
             let dir = PathBuf::from(dir);
             std::fs::create_dir_all(&dir)?;
+            let dir = dir.canonicalize().unwrap_or(dir);
             tracing::info!("upload temps: {} (outside the served tree)", dir.display());
             storage = storage.with_temp_dir(dir);
         }
@@ -153,20 +155,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .cleanup_interval(cleanup_interval)
             .session_ttl(session_ttl);
         if let Ok(key_hex) = std::env::var("LIBFW_PATH_KEY") {
-            match EncryptedPathCodec::from_hex(&key_hex) {
-                Ok(codec) => {
-                    builder = builder.path_codec(codec);
-                    tracing::info!("shadow paths: encrypted (LIBFW_PATH_KEY set)");
-                }
-                Err(err) => tracing::warn!(
-                    "LIBFW_PATH_KEY ignored ({err}); falling back to identity paths"
-                ),
-            }
+            let codec = EncryptedPathCodec::from_hex(&key_hex)
+                .map_err(|err| format!("invalid LIBFW_PATH_KEY: {err}"))?;
+            builder = builder.path_codec(codec);
+            tracing::info!("shadow paths: encrypted (LIBFW_PATH_KEY set)");
         }
         builder.build()
-    });
-    let health = Arc::new(Health {
-        storage_root: root.clone(),
     });
 
     // tus-style expiry: sweep abandoned session-upload temps so a
@@ -178,27 +172,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     state.spawn_stale_session_cleanup();
 
-    // `GET /health` — service info (no auth required). The captured health
-    // state is cloned into the request handler so the router remains stateless.
-    let health_route = {
-        let health = health.clone();
-        move || {
-            let health = health.clone();
-            async move {
-                Json(serde_json::json!({
-                    "service": "libfw-axum-server",
-                    "status": "ok",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "protocol": libfw_core::protocol_header_value(),
-                    "storage_root": health.storage_root.to_string_lossy(),
-                }))
-            }
-        }
+    // `GET /health` — service info (no auth required; omits server paths).
+    let health_route = || async {
+        Json(serde_json::json!({
+            "service": "libfw-axum-server",
+            "status": "ok",
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": libfw_core::protocol_header_value(),
+        }))
     };
 
-    // Permissive CORS for the dev demo: the page can point its "server URL"
-    // at a different origin (e.g. a remote libfw deployment). Production
-    // deployments should restrict this.
+    // Explicit CORS header lists: Fetch spec does not match `Authorization`
+    // against `Access-Control-Allow-Headers: *`, so allowed and exposed
+    // headers must be enumerated explicitly for cross-origin browser clients.
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::HEAD, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            RANGE,
+            IF_RANGE,
+            IF_NONE_MATCH,
+            HeaderName::from_static(libfw_core::HEADER_PROTOCOL),
+            HeaderName::from_static(HEADER_COMPRESS),
+            HeaderName::from_static(HEADER_ACCEPT_COMPRESS),
+            HeaderName::from_static(HEADER_COMPRESS_LEVEL),
+            HeaderName::from_static(HEADER_FILE_META),
+            HeaderName::from_static(HEADER_OFFSET),
+            HeaderName::from_static(HEADER_FINAL),
+            HeaderName::from_static(HEADER_SESSION),
+            HeaderName::from_static(HEADER_SESSION_STATUS),
+        ])
+        .expose_headers([
+            ETAG,
+            CONTENT_RANGE,
+            CONTENT_LENGTH,
+            ACCEPT_RANGES,
+            VARY,
+            HeaderName::from_static(HEADER_COMPRESS),
+            HeaderName::from_static(HEADER_COMPRESS_LEVEL),
+        ]);
+
     let app = router(state)
         .route("/", get(index))
         .route("/health", get(health_route))
@@ -206,7 +221,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/sdk",
             ServeDir::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdk")),
         )
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .layer(SetResponseHeaderLayer::if_not_present(
             CACHE_CONTROL,
             HeaderValue::from_static("no-store, max-age=0"),

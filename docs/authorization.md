@@ -66,8 +66,11 @@ Two consequences worth designing for:
 
 | `AuthError` | Status |
 | --- | --- |
-| `MissingToken`, `Invalid(_)`, `Expired` | `401 Unauthorized` |
+| `MissingToken`, `Invalid(_)`, `Expired` | `401 Unauthorized` (with `WWW-Authenticate: Bearer`) |
 | `Forbidden { path, action }` | `403 Forbidden` |
+
+The `BearerClaims` extractor parses the `Bearer` scheme case-insensitively and
+rejects empty tokens with `401`.
 
 ---
 
@@ -115,7 +118,7 @@ pub struct StaticTokenVerifier {
 }
 
 impl StaticTokenVerifier {
-    /// `TOKENS="alice:tok-a:rw:/,bob:tok-b:r:/public"` style loading.
+    /// `LIBFW_TOKENS="alice:tok-a:rw:/,bob:tok-b:r:/public"` style loading.
     pub fn from_env() -> Self {
         let mut tokens = HashMap::new();
         for entry in std::env::var("LIBFW_TOKENS").unwrap_or_default().split(',') {
@@ -194,7 +197,6 @@ payload  = { "sub": "...", "exp": 1710000000, "r": true, "w": false,
 [dependencies]
 hmac = "0.12"
 sha2 = "0.10"
-subtle = "2"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -205,7 +207,6 @@ use hmac::{Hmac, Mac};
 use libfw_core::auth::{AuthError, TokenVerifier};
 use libfw_core::claims::{Permission, TokenClaims};
 use sha2::Sha256;
-use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -223,7 +224,7 @@ struct Payload {
 }
 
 pub struct HmacVerifier {
-    secret: Vec<u8>,
+    pub secret: Vec<u8>,
 }
 
 fn b64_decode(s: &str) -> Option<Vec<u8>> {
@@ -451,7 +452,7 @@ ACLs, extension rules, read-only mounts, deny-lists, quotas:
 
 ```rust
 use libfw_core::auth::{Action, AuthError, Validator};
-use libfw_core::claims::{Permission, TokenClaims};
+use libfw_core::claims::TokenClaims;
 
 /// Read-only mirror: `Write` is denied everywhere, `Read` only under the
 /// token's paths (delegates the rest to the default rule).

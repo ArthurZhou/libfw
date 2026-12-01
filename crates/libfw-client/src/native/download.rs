@@ -7,24 +7,24 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::StreamExt;
-use libfw_core::compress::{CompressionFormat, decompressor};
+use libfw_core::compress::{decompressor, CompressionFormat};
 use libfw_core::{HEADER_COMPRESS, MIN_PARALLEL_DOWNLOAD_BYTES};
 use reqwest::header::{CONTENT_LENGTH, ETAG, IF_RANGE, RANGE};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
-use super::{NativeClient, NativeEvent, validate_relative};
+use super::{response_retry_after_ms, validate_relative, NativeClient, NativeEvent};
+use crate::tune::{now_ms, TransferKind};
 use crate::LibfwError;
-use crate::tune::{TransferKind, now_ms};
+
+/// Maximum number of full-file restarts (from `416` or unexpected `200`).
+const MAX_RESTARTS: u32 = 3;
 
 /// Persisted resume state for one destination file.
-///
-/// The browser engine keeps this in IndexedDB; natively a tiny JSON sidecar
-/// next to the destination is enough. It is keyed by the server's ETag, so a
-/// changed remote file (new ETag) transparently restarts from byte 0.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ResumeState {
     etag: String,
@@ -38,12 +38,19 @@ fn resume_path(dest: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn load_resume(dest: &Path) -> Option<ResumeState> {
-    let text = std::fs::read_to_string(resume_path(dest)).ok()?;
+/// Temporary staging path for atomic sidecar writes.
+fn resume_tmp_path(dest: &Path) -> PathBuf {
+    let mut name = dest.as_os_str().to_owned();
+    name.push(".libfw-resume.json.tmp");
+    PathBuf::from(name)
+}
+
+async fn load_resume(dest: &Path) -> Option<ResumeState> {
+    let text = tokio::fs::read_to_string(resume_path(dest)).await.ok()?;
     serde_json::from_str(&text).ok()
 }
 
-fn save_resume(dest: &Path, etag: &str, offset: u64) -> Result<(), LibfwError> {
+async fn save_resume(dest: &Path, etag: &str, offset: u64) -> Result<(), LibfwError> {
     let state = ResumeState {
         etag: etag.to_string(),
         offset,
@@ -51,11 +58,21 @@ fn save_resume(dest: &Path, etag: &str, offset: u64) -> Result<(), LibfwError> {
     let text = serde_json::to_string(&state)
         .map_err(|e| LibfwError::Storage(format!("resume state: {e}")))?;
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| LibfwError::Storage(format!("create dir {}: {e}", parent.display())))?;
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| LibfwError::Storage(format!("create dir {}: {e}", parent.display())))?;
+        }
     }
-    std::fs::write(resume_path(dest), text)
-        .map_err(|e| LibfwError::Storage(format!("write resume state: {e}")))
+    let tmp = resume_tmp_path(dest);
+    let final_path = resume_path(dest);
+    if let Err(e) = tokio::fs::write(&tmp, text).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(LibfwError::Storage(format!("write resume state: {e}")));
+    }
+    tokio::fs::rename(&tmp, &final_path).await.map_err(|e| {
+        LibfwError::Storage(format!("rename resume state: {e}"))
+    })
 }
 
 /// Save the resume offset at most once per this many bytes (matches the
@@ -119,62 +136,157 @@ impl NativeClient {
         validate_relative(remote)?;
         let dest = dest.as_ref();
         let params = self.prepare_transfer(TransferKind::Download).await?;
-
-        let mut attempt = self.download_once(remote, dest, params.compress_level, false);
-        let mut outcome = attempt.await;
-        if let Err(e) = &outcome {
-            if super::is_restart_err(e) {
-                self.log(format!(
-                    "`{remote}` changed or shrank on the server; restarting from byte 0"
-                ));
-                attempt = self.download_once(remote, dest, params.compress_level, true);
-                outcome = attempt.await;
-            }
-        }
+        let counter = AtomicU64::new(0);
+        let outcome = self
+            .download_file_with_counter(remote, dest, params.compress_level, &counter, None)
+            .await;
         self.finish_transfer(outcome.is_ok());
         outcome
     }
 
+    /// Download one file using a caller-supplied cumulative byte counter
+    /// (shared across concurrent files in `download_folder`).
+    pub(super) async fn download_file_with_counter(
+        &self,
+        remote: &str,
+        dest: &Path,
+        level: i32,
+        shared_done: &AtomicU64,
+        folder_total: Option<u64>,
+    ) -> Result<u64, LibfwError> {
+        validate_relative(remote)?;
+        let mut restarts = 0u32;
+        let mut force_restart = false;
+        let mut force_sequential = false;
+        loop {
+            match self
+                .download_once(
+                    remote,
+                    dest,
+                    level,
+                    force_restart,
+                    force_sequential,
+                    shared_done,
+                    folder_total,
+                )
+                .await
+            {
+                Ok(moved) => return Ok(moved),
+                Err(LibfwError::Http { status: 200, .. }) => {
+                    restarts += 1;
+                    if restarts >= MAX_RESTARTS {
+                        force_sequential = true;
+                    }
+                    force_restart = true;
+                    self.log(format!(
+                        "`{remote}` returned 200 to a Range GET; restarting from byte 0"
+                    ));
+                }
+                Err(LibfwError::Http { status: 416, url }) => {
+                    restarts += 1;
+                    if restarts > MAX_RESTARTS {
+                        return Err(LibfwError::Http { status: 416, url });
+                    }
+                    force_restart = true;
+                    self.log(format!(
+                        "`{remote}` shrank on the server (416); restarting from byte 0"
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// One download pass. `force_restart` ignores any persisted resume offset.
+    #[allow(clippy::too_many_arguments)]
     async fn download_once(
         &self,
         remote: &str,
         dest: &Path,
         level: i32,
         force_restart: bool,
+        force_sequential: bool,
+        shared_done: &AtomicU64,
+        folder_total: Option<u64>,
     ) -> Result<u64, LibfwError> {
-        let (etag, size) = self.fetch_meta(remote).await?;
+        let (etag, maybe_size) = self.fetch_meta(remote).await?;
+        let known_size = maybe_size;
 
-        // Resume only when the remote is the *same version* as the partial we
-        // hold: a different ETag means the bytes on disk are unrelated.
-        let resume = load_resume(dest).filter(|r| !force_restart && r.etag == etag);
-        let local_len = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-        let start = match resume {
-            Some(state) if state.offset <= size && local_len >= state.offset => state.offset,
+        // Resume only when the remote is the same version as the partial we
+        // hold (matching non-empty ETag).
+        let resume = load_resume(dest)
+            .await
+            .filter(|r| !force_restart && !etag.is_empty() && r.etag == etag);
+        let local_len = tokio::fs::metadata(dest).await.map(|m| m.len()).unwrap_or(0);
+        let start = match (resume, known_size) {
+            (Some(state), Some(size)) if state.offset <= size && local_len >= state.offset => {
+                state.offset
+            }
+            (Some(state), None) if local_len >= state.offset => state.offset,
             _ => 0,
         };
         if start > 0 {
-            self.log(format!("resuming `{remote}` at byte {start} of {size}"));
+            self.log(format!(
+                "resuming `{remote}` at byte {start} of {}",
+                known_size.unwrap_or(0)
+            ));
         }
 
         self.emit(NativeEvent::FileStart {
             path: remote.to_string(),
-            size,
+            size: known_size.unwrap_or(0),
         });
 
-        if start == size {
-            // Empty file, or already fully on disk.
-            self.emit(NativeEvent::FileDone {
-                path: remote.to_string(),
-                bytes: 0,
+        if let Some(size) = known_size {
+            if start == size {
+                // Create/truncate 0-byte files on disk so they actually exist.
+                if size == 0 {
+                    if let Some(parent) = dest.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                                LibfwError::Storage(format!("create dir {}: {e}", parent.display()))
+                            })?;
+                        }
+                    }
+                    tokio::fs::File::create(dest).await.map_err(|e| {
+                        LibfwError::Storage(format!("create {}: {e}", dest.display()))
+                    })?;
+                    let _ = save_resume(dest, &etag, 0).await;
+                } else {
+                    let done = shared_done
+                        .fetch_add(start, Ordering::Relaxed)
+                        .saturating_add(start);
+                    let total = folder_total.unwrap_or(size);
+                    self.emit(NativeEvent::Progress {
+                        done: done.min(total),
+                        total,
+                    });
+                }
+                self.emit(NativeEvent::FileDone {
+                    path: remote.to_string(),
+                    bytes: 0,
+                });
+                return Ok(0);
+            }
+        }
+
+        if start > 0 {
+            let done = shared_done
+                .fetch_add(start, Ordering::Relaxed)
+                .saturating_add(start);
+            let total = folder_total.unwrap_or_else(|| known_size.unwrap_or(0));
+            self.emit(NativeEvent::Progress {
+                done: if total > 0 { done.min(total) } else { done },
+                total,
             });
-            return Ok(0);
         }
 
         if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| LibfwError::Storage(format!("create dir {}: {e}", parent.display())))?;
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                    LibfwError::Storage(format!("create dir {}: {e}", parent.display()))
+                })?;
+            }
         }
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
@@ -185,60 +297,74 @@ impl NativeClient {
             .await
             .map_err(|e| LibfwError::Storage(format!("open {}: {e}", dest.display())))?;
 
-        // Small files and short tails stream in one request; everything else
-        // is fetched in bounded batches so the tuned window/chunk size can be
-        // re-read mid-file (see `should_chunked`).
-        let moved = if should_chunked(size, start) {
-            let mut cursor = start;
-            let mut moved = 0u64;
-            while cursor < size {
-                // Re-read the live parameters before every batch: the ramp may
-                // have moved them while the previous batch was in flight.
-                let window = self
-                    .with_tune(|t| t.params().download_window.max(1))
-                    .unwrap_or(self.config().download_window.max(1));
-                let chunk_size = self
-                    .with_tune(|t| t.params().chunk_size.max(1))
-                    .unwrap_or(self.config().chunk_size.max(1));
-                let end = cursor.saturating_add(batch_span(size - cursor, chunk_size, window));
-                let got = self
-                    .download_batch(
-                        remote, &etag, &mut file, cursor, end, size, moved, window, chunk_size,
-                        level, dest,
-                    )
-                    .await?;
-                if got == 0 {
-                    break;
+        let (moved, final_size) = match known_size {
+            Some(size) if !force_sequential && should_chunked(size, start) => {
+                let mut cursor = start;
+                let mut moved = 0u64;
+                while cursor < size {
+                    let window = self
+                        .with_tune(|t| t.params().download_window.max(1))
+                        .unwrap_or(self.config().download_window.max(1));
+                    let chunk_size = self
+                        .with_tune(|t| t.params().chunk_size.max(1))
+                        .unwrap_or(self.config().chunk_size.max(1));
+                    let end = cursor.saturating_add(batch_span(size - cursor, chunk_size, window));
+                    let got = self
+                        .download_batch(
+                            remote,
+                            &etag,
+                            &mut file,
+                            cursor,
+                            end,
+                            folder_total.unwrap_or(size),
+                            window,
+                            chunk_size,
+                            level,
+                            dest,
+                            shared_done,
+                        )
+                        .await?;
+                    if got == 0 {
+                        break;
+                    }
+                    cursor = cursor.saturating_add(got);
+                    moved = moved.saturating_add(got);
+                    let _ = save_resume(dest, &etag, cursor).await;
                 }
-                cursor = cursor.saturating_add(got);
-                moved = moved.saturating_add(got);
-                // Persist progress once per batch (an atomic write, but not a
-                // free one).
-                let _ = save_resume(dest, &etag, cursor);
+                (moved, size)
             }
-            moved
-        } else {
-            self.download_sequential(remote, &etag, &mut file, start, size, level, dest)
+            _ => {
+                self.download_sequential(
+                    remote,
+                    &etag,
+                    &mut file,
+                    start,
+                    known_size,
+                    folder_total,
+                    level,
+                    dest,
+                    shared_done,
+                )
                 .await?
+            }
         };
 
-        // A resumed file may still carry bytes beyond EOF (the remote shrank
-        // but kept the same ETag — impossible in practice, cheap to enforce).
-        file.set_len(size)
+        file.set_len(final_size)
             .await
             .map_err(|e| LibfwError::Storage(format!("truncate {}: {e}", dest.display())))?;
         file.flush()
             .await
             .map_err(|e| LibfwError::Storage(format!("flush {}: {e}", dest.display())))?;
 
-        let computed = start.saturating_add(moved);
-        if computed != size {
-            return Err(LibfwError::Protocol(format!(
-                "download of `{remote}` stopped at {computed} bytes, expected {size}"
-            )));
+        if let Some(size) = known_size {
+            let computed = start.saturating_add(moved);
+            if computed != size && final_size != size {
+                return Err(LibfwError::Protocol(format!(
+                    "download of `{remote}` stopped at {computed} bytes, expected {size}"
+                )));
+            }
         }
-        // Keep the completed offset so a repeated download is a no-op.
-        let _ = save_resume(dest, &etag, size);
+        let _ = save_resume(dest, &etag, final_size).await;
         self.emit(NativeEvent::FileDone {
             path: remote.to_string(),
             bytes: moved,
@@ -246,33 +372,48 @@ impl NativeClient {
         Ok(moved)
     }
 
-    /// `HEAD /file/<path>` → `(etag, size)`.
-    pub(super) async fn fetch_meta(&self, remote: &str) -> Result<(String, u64), LibfwError> {
+    /// `HEAD /file/<path>` → `(etag, Option<size>)`, retrying transient
+    /// failures with jittered backoff.
+    pub(super) async fn fetch_meta(&self, remote: &str) -> Result<(String, Option<u64>), LibfwError> {
         let url = self.file_url(remote);
-        let resp = self
-            .http()
-            .head(&url)
-            .headers(self.headers(false, None))
-            .send()
-            .await
-            .map_err(|e| LibfwError::Network(e.to_string()))?;
-        let status = resp.status().as_u16();
-        if status != 200 {
-            return Err(LibfwError::Http { status, url });
+        let mut attempt = 0u32;
+        loop {
+            let res = async {
+                let resp = self
+                    .http()
+                    .head(&url)
+                    .headers(self.headers(false, None))
+                    .send()
+                    .await
+                    .map_err(|e| (LibfwError::Network(e.to_string()), None))?;
+                let status = resp.status().as_u16();
+                if status != 200 {
+                    let ra = response_retry_after_ms(&resp);
+                    return Err((LibfwError::Http { status, url: url.clone() }, ra));
+                }
+                let etag = header_str(&resp, ETAG.as_str());
+                let size = header_str(&resp, CONTENT_LENGTH.as_str())
+                    .parse::<u64>()
+                    .ok();
+                Ok((etag, size))
+            }
+            .await;
+            match res {
+                Ok(meta) => return Ok(meta),
+                Err((e, retry_after)) => {
+                    if !e.is_retryable() || attempt >= self.config().max_retries {
+                        return Err(e);
+                    }
+                    let delay = self.retry_delay(attempt, retry_after);
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                }
+            }
         }
-        let etag = header_str(&resp, ETAG.as_str());
-        let size = header_str(&resp, CONTENT_LENGTH.as_str())
-            .parse::<u64>()
-            .ok()
-            .unwrap_or(0);
-        Ok((etag, size))
     }
 
     /// One batch: `window` concurrent range GETs over `[from, to)`, written in
     /// order so the download can resume from a contiguous offset.
-    ///
-    /// `total` is the whole file size and `done_base` the bytes this run has
-    /// already written, so progress stays meaningful across batches.
     #[allow(clippy::too_many_arguments)]
     async fn download_batch(
         &self,
@@ -282,11 +423,11 @@ impl NativeClient {
         from: u64,
         to: u64,
         total: u64,
-        done_base: u64,
         window: usize,
         chunk_size: u64,
         level: i32,
         dest: &Path,
+        shared_done: &AtomicU64,
     ) -> Result<u64, LibfwError> {
         let chunks = parallel_chunks(from, to, chunk_size);
         let remote_owned = remote.to_string();
@@ -312,14 +453,11 @@ impl NativeClient {
             let (chunk_start, data, rtt) = match result {
                 Ok(part) => part,
                 Err(e) => {
-                    // Record the failure so the engine can shrink parameters,
-                    // then surface it (the caller may restart the file).
-                    self.tune_tick(done_base.saturating_add(moved), None, true);
+                    self.tune_tick(shared_done.load(Ordering::Relaxed), None, true);
                     return Err(e);
                 }
             };
             pending.insert(chunk_start, data);
-            // Flush everything that is now contiguous.
             while let Some(data) = pending.remove(&cursor) {
                 file.seek(std::io::SeekFrom::Start(cursor))
                     .await
@@ -327,24 +465,33 @@ impl NativeClient {
                 file.write_all(&data)
                     .await
                     .map_err(|e| LibfwError::Storage(format!("write: {e}")))?;
-                cursor = cursor.saturating_add(data.len() as u64);
-                moved = moved.saturating_add(data.len() as u64);
+                let len = data.len() as u64;
+                cursor = cursor.saturating_add(len);
+                moved = moved.saturating_add(len);
+                let cumulative = shared_done
+                    .fetch_add(len, Ordering::Relaxed)
+                    .saturating_add(len);
                 self.emit(NativeEvent::Progress {
-                    done: done_base.saturating_add(moved),
+                    done: if total > 0 {
+                        cumulative.min(total)
+                    } else {
+                        cumulative
+                    },
                     total,
                 });
                 if cursor >= last_saved.saturating_add(RESUME_SAVE_EVERY) {
                     last_saved = cursor;
-                    let _ = save_resume(dest, etag, cursor);
+                    let _ = save_resume(dest, etag, cursor).await;
                 }
-                self.tune_tick(done_base.saturating_add(moved), Some(rtt), false);
+                self.tune_tick(cumulative, Some(rtt), false);
             }
         }
         Ok(moved)
     }
 
     /// Single-connection download of `[start, size)`, streamed and
-    /// decompressed incrementally so memory stays bounded.
+    /// decompressed incrementally with retries on transient errors and
+    /// transparent fallback when a proxy/server returns `200 OK`.
     #[allow(clippy::too_many_arguments)]
     async fn download_sequential(
         &self,
@@ -352,64 +499,175 @@ impl NativeClient {
         etag: &str,
         file: &mut tokio::fs::File,
         start: u64,
-        size: u64,
+        known_size: Option<u64>,
+        folder_total: Option<u64>,
         level: i32,
         dest: &Path,
-    ) -> Result<u64, LibfwError> {
-        let (resp, rtt) = self
-            .range_request(remote, etag, start, size, level)
-            .await?;
-        let format = compression_format(&resp);
-        let mut dec = decompressor(format);
+        shared_done: &AtomicU64,
+    ) -> Result<(u64, u64), LibfwError> {
         let mut cursor = start;
         let mut moved = 0u64;
-        let mut last_saved = 0u64;
-        let mut body = resp.bytes_stream();
-        let mut out = Vec::new();
+        let mut last_saved = start;
+        let mut attempt = 0u32;
+        let url = self.file_url(remote);
 
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|e| LibfwError::Network(e.to_string()))?;
-            out.clear();
-            dec.decompress(&chunk, &mut out)
-                .map_err(|e| LibfwError::Decompress(e.to_string()))?;
-            if out.is_empty() {
+        loop {
+            let mut request = self
+                .http()
+                .get(&url)
+                .headers(self.headers(self.config().compress, Some(level)));
+            if let Some(size) = known_size {
+                let last = size.saturating_sub(1);
+                request = request.header(RANGE, format!("bytes={cursor}-{last}"));
+                if cursor > 0 && !etag.is_empty() {
+                    request = request.header(IF_RANGE, etag);
+                }
+            } else if cursor > 0 {
+                request = request.header(RANGE, format!("bytes={cursor}-"));
+                if !etag.is_empty() {
+                    request = request.header(IF_RANGE, etag);
+                }
+            }
+
+            let t0 = now_ms();
+            let resp = match request.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let err = LibfwError::Network(e.to_string());
+                    if attempt >= self.config().max_retries {
+                        return Err(err);
+                    }
+                    let delay = self.retry_delay(attempt, None);
+                    attempt += 1;
+                    self.log(format!(
+                        "retrying `{remote}` (attempt {attempt}): {err}"
+                    ));
+                    self.tune_tick(shared_done.load(Ordering::Relaxed), None, true);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
+            let rtt = now_ms() - t0;
+            let status = resp.status();
+            match status {
+                StatusCode::OK => {
+                    // Server or intermediary returned full body; restart write at 0.
+                    cursor = 0;
+                    moved = 0;
+                }
+                StatusCode::PARTIAL_CONTENT => {}
+                other => {
+                    let ra = response_retry_after_ms(&resp);
+                    let err = LibfwError::Http {
+                        status: other.as_u16(),
+                        url: url.clone(),
+                    };
+                    if !err.is_retryable() || attempt >= self.config().max_retries {
+                        return Err(err);
+                    }
+                    let delay = self.retry_delay(attempt, ra);
+                    attempt += 1;
+                    self.log(format!(
+                        "retrying `{remote}` (attempt {attempt}): {err}"
+                    ));
+                    self.tune_tick(shared_done.load(Ordering::Relaxed), None, true);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            }
+
+            let format = compression_format(&resp);
+            let mut dec = decompressor(format);
+            let mut body = resp.bytes_stream();
+            let mut out = Vec::new();
+            let total = folder_total.unwrap_or_else(|| known_size.unwrap_or(0));
+            let mut stream_err: Option<LibfwError> = None;
+
+            while let Some(chunk) = body.next().await {
+                let chunk = match chunk {
+                    Ok(c) => c,
+                    Err(e) => {
+                        stream_err = Some(LibfwError::Network(e.to_string()));
+                        break;
+                    }
+                };
+                out.clear();
+                dec.decompress(&chunk, &mut out)
+                    .map_err(|e| LibfwError::Decompress(e.to_string()))?;
+                if out.is_empty() {
+                    continue;
+                }
+                file.seek(std::io::SeekFrom::Start(cursor))
+                    .await
+                    .map_err(|e| LibfwError::Storage(format!("seek: {e}")))?;
+                file.write_all(&out)
+                    .await
+                    .map_err(|e| LibfwError::Storage(format!("write: {e}")))?;
+                let len = out.len() as u64;
+                cursor = cursor.saturating_add(len);
+                moved = moved.saturating_add(len);
+                if cursor >= last_saved.saturating_add(RESUME_SAVE_EVERY) {
+                    last_saved = cursor;
+                    let _ = save_resume(dest, etag, cursor).await;
+                }
+                let cumulative = shared_done
+                    .fetch_add(len, Ordering::Relaxed)
+                    .saturating_add(len);
+                self.emit(NativeEvent::Progress {
+                    done: if total > 0 {
+                        cumulative.min(total)
+                    } else {
+                        cumulative
+                    },
+                    total,
+                });
+                self.tune_tick(cumulative, Some(rtt), false);
+            }
+
+            if let Some(err) = stream_err {
+                if attempt >= self.config().max_retries {
+                    return Err(err);
+                }
+                let delay = self.retry_delay(attempt, None);
+                attempt += 1;
+                self.log(format!(
+                    "retrying `{remote}` from offset {cursor} (attempt {attempt}): {err}"
+                ));
+                self.tune_tick(shared_done.load(Ordering::Relaxed), None, true);
+                tokio::time::sleep(delay).await;
                 continue;
             }
-            file.seek(std::io::SeekFrom::Start(cursor))
-                .await
-                .map_err(|e| LibfwError::Storage(format!("seek: {e}")))?;
-            file.write_all(&out)
-                .await
-                .map_err(|e| LibfwError::Storage(format!("write: {e}")))?;
-            cursor = cursor.saturating_add(out.len() as u64);
-            moved = moved.saturating_add(out.len() as u64);
-            if cursor >= last_saved.saturating_add(RESUME_SAVE_EVERY) {
-                last_saved = cursor;
-                let _ = save_resume(dest, etag, cursor);
-            }
-            self.emit(NativeEvent::Progress {
-                done: moved,
-                total: size,
-            });
-            self.tune_tick(moved, Some(rtt), false);
-        }
 
-        out.clear();
-        dec.finish(&mut out)
-            .map_err(|e| LibfwError::Decompress(e.to_string()))?;
-        if !out.is_empty() {
-            file.seek(std::io::SeekFrom::Start(cursor))
-                .await
-                .map_err(|e| LibfwError::Storage(format!("seek: {e}")))?;
-            file.write_all(&out)
-                .await
-                .map_err(|e| LibfwError::Storage(format!("write: {e}")))?;
-            moved = moved.saturating_add(out.len() as u64);
+            out.clear();
+            dec.finish(&mut out)
+                .map_err(|e| LibfwError::Decompress(e.to_string()))?;
+            if !out.is_empty() {
+                file.seek(std::io::SeekFrom::Start(cursor))
+                    .await
+                    .map_err(|e| LibfwError::Storage(format!("seek: {e}")))?;
+                file.write_all(&out)
+                    .await
+                    .map_err(|e| LibfwError::Storage(format!("write: {e}")))?;
+                let len = out.len() as u64;
+                cursor = cursor.saturating_add(len);
+                moved = moved.saturating_add(len);
+                let cumulative = shared_done
+                    .fetch_add(len, Ordering::Relaxed)
+                    .saturating_add(len);
+                self.emit(NativeEvent::Progress {
+                    done: if total > 0 {
+                        cumulative.min(total)
+                    } else {
+                        cumulative
+                    },
+                    total,
+                });
+            }
+            return Ok((moved, known_size.unwrap_or(cursor)));
         }
-        Ok(moved)
     }
 
-    /// One range GET with per-chunk exponential-backoff retries.
+    /// One range GET with per-chunk jittered backoff retries on transient errors.
     async fn get_range_with_retry(
         &self,
         remote: &str,
@@ -431,17 +689,17 @@ impl NativeClient {
                     }
                     return Ok((data, rtt));
                 }
-                // "File changed" — retrying is pointless; restart instead.
-                Err(e) if super::is_restart_err(&e) => return Err(e),
-                Err(e) => {
-                    if attempt >= self.config().max_retries {
+                Err((e, _)) if super::is_restart_err(&e) => return Err(e),
+                Err((e, retry_after)) => {
+                    if !e.is_retryable() || attempt >= self.config().max_retries {
                         return Err(e);
                     }
+                    let delay = self.retry_delay(attempt, retry_after);
                     attempt += 1;
                     self.log(format!(
                         "retrying chunk {start}..{end} of `{remote}` (attempt {attempt}): {e}"
                     ));
-                    tokio::time::sleep(self.backoff(attempt)).await;
+                    tokio::time::sleep(delay).await;
                 }
             }
         }
@@ -455,19 +713,19 @@ impl NativeClient {
         start: u64,
         end: u64,
         level: i32,
-    ) -> Result<(Vec<u8>, f64), LibfwError> {
+    ) -> Result<(Vec<u8>, f64), (LibfwError, Option<u32>)> {
         let (resp, rtt) = self.range_request(remote, etag, start, end, level).await?;
         let format = compression_format(&resp);
         let mut dec = decompressor(format);
         let body = resp
             .bytes()
             .await
-            .map_err(|e| LibfwError::Network(e.to_string()))?;
+            .map_err(|e| (LibfwError::Network(e.to_string()), None))?;
         let mut out = Vec::new();
         dec.decompress(&body, &mut out)
-            .map_err(|e| LibfwError::Decompress(e.to_string()))?;
+            .map_err(|e| (LibfwError::Decompress(e.to_string()), None))?;
         dec.finish(&mut out)
-            .map_err(|e| LibfwError::Decompress(e.to_string()))?;
+            .map_err(|e| (LibfwError::Decompress(e.to_string()), None))?;
         Ok((out, rtt))
     }
 
@@ -479,7 +737,7 @@ impl NativeClient {
         start: u64,
         end: u64,
         level: i32,
-    ) -> Result<(reqwest::Response, f64), LibfwError> {
+    ) -> Result<(reqwest::Response, f64), (LibfwError, Option<u32>)> {
         let url = self.file_url(remote);
         let last = end.saturating_sub(1);
         let mut request = self
@@ -494,16 +752,20 @@ impl NativeClient {
         let resp = request
             .send()
             .await
-            .map_err(|e| LibfwError::Network(e.to_string()))?;
+            .map_err(|e| (LibfwError::Network(e.to_string()), None))?;
         let rtt = now_ms() - t0;
         match resp.status() {
             StatusCode::PARTIAL_CONTENT => Ok((resp, rtt)),
-            // 200 to a ranged request means the file changed under us; 416
-            // means it shrank. Both are "restart from byte 0".
-            other => Err(LibfwError::Http {
-                status: other.as_u16(),
-                url,
-            }),
+            other => {
+                let ra = response_retry_after_ms(&resp);
+                Err((
+                    LibfwError::Http {
+                        status: other.as_u16(),
+                        url,
+                    },
+                    ra,
+                ))
+            }
         }
     }
 }
@@ -566,15 +828,16 @@ mod tests {
         assert_eq!(batch_span(1024, 0, 0), 1);
     }
 
-    #[test]
-    fn resume_sidecar_round_trips() {
+    #[tokio::test]
+    async fn resume_sidecar_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("file.bin");
-        assert!(load_resume(&dest).is_none());
-        save_resume(&dest, "\"abc\"", 1234).unwrap();
-        let state = load_resume(&dest).unwrap();
+        assert!(load_resume(&dest).await.is_none());
+        save_resume(&dest, "\"abc\"", 1234).await.unwrap();
+        let state = load_resume(&dest).await.unwrap();
         assert_eq!(state.etag, "\"abc\"");
         assert_eq!(state.offset, 1234);
         assert!(resume_path(&dest).exists());
+        assert!(!resume_tmp_path(&dest).exists());
     }
 }

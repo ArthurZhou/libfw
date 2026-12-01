@@ -14,7 +14,52 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{AbortController, Headers, Request, RequestInit, Response, XmlHttpRequest, XmlHttpRequestEventTarget};
 
+use crate::config::{parse_retry_after_ms, ClientConfig};
 use crate::error::{js_value_string, LibfwError};
+use crate::state::{AbortGuard, TaskControl};
+use crate::tune::now_ms;
+
+/// Sleep for `ms` milliseconds on the JS event loop.
+///
+/// Resolves immediately if `ms == 0` or if `window` is unavailable (e.g. a
+/// non-browser host or Web Worker without `window`).
+pub async fn sleep_ms(ms: u32) {
+    if ms == 0 {
+        return;
+    }
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        let Some(window) = web_sys::window() else {
+            let _ = resolve.call0(&JsValue::UNDEFINED);
+            return;
+        };
+        let f: &js_sys::Function = resolve.unchecked_ref();
+        if window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(f, ms as i32)
+            .is_err()
+        {
+            let _ = resolve.call0(&JsValue::UNDEFINED);
+        }
+    });
+    let _ = JsFuture::from(promise).await;
+}
+
+/// Register an [`AbortController`] with `control` so [`TaskControl::cancel`]
+/// aborts the in-flight request immediately.
+pub fn register_abort(control: &TaskControl, ctrl: &AbortController) -> AbortGuard {
+    let ctrl = ctrl.clone();
+    control.register_abort(move || {
+        ctrl.abort();
+    })
+}
+
+/// Parse an HTTP `Retry-After` header from a fetch `Response`, if present.
+pub fn response_retry_after_ms(resp: &Response) -> Option<u32> {
+    resp.headers()
+        .get("retry-after")
+        .ok()
+        .flatten()
+        .and_then(|v| parse_retry_after_ms(&v))
+}
 
 /// Build a `Request` for `url` with the given method, headers and body.
 ///
@@ -61,8 +106,9 @@ pub async fn fetch(
 ///
 /// The timeout is enforced by aborting the request's `AbortController` only
 /// when the deadline actually fires. If the underlying promise resolves or
-/// rejects before that time, the timer is cleared so it cannot abort a
-/// finished request and generate a spurious `AbortError` later.
+/// rejects before that time, the timer is cleared. All `Closure`s are dropped
+/// asynchronously via `setTimeout(0)` so a live callback is never freed while
+/// still on the JS call stack.
 fn with_timeout(
     promise: js_sys::Promise,
     ms: u32,
@@ -71,82 +117,98 @@ fn with_timeout(
     if ms == 0 {
         return promise;
     }
+    let Some(window) = web_sys::window() else {
+        return promise;
+    };
 
     let holders: Rc<RefCell<Vec<Closure<dyn FnMut(JsValue)>>>> = Rc::new(RefCell::new(Vec::new()));
     let timeout_holder: Rc<RefCell<Option<Closure<dyn FnMut()>>>> = Rc::new(RefCell::new(None));
     let scheduled = Rc::new(Cell::new(None::<i32>));
+    let finished = Rc::new(Cell::new(false));
+
+    let defer_drop = {
+        let window = window.clone();
+        let holders = holders.clone();
+        let timeout_holder = timeout_holder.clone();
+        Rc::new(move || {
+            let holders = holders.clone();
+            let timeout_holder = timeout_holder.clone();
+            let drop_cb = Closure::once_into_js(move || {
+                holders.borrow_mut().clear();
+                timeout_holder.borrow_mut().take();
+            });
+            let cb: &js_sys::Function = drop_cb.unchecked_ref();
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(cb, 0);
+        })
+    };
 
     js_sys::Promise::new(&mut |resolve, reject| {
-        let Some(window) = web_sys::window() else {
-            // No browser window at all: just pass through the underlying
-            // promise without imposing a timeout.
-            let resolve_fn = js_sys::Function::from(resolve.clone());
-            let reject_fn = js_sys::Function::from(reject.clone());
-            let on_ok = Closure::wrap(Box::new(move |v: JsValue| {
-                let _ = resolve_fn.call1(&JsValue::UNDEFINED, &v);
-            }) as Box<dyn FnMut(JsValue)>);
-            let on_err = Closure::wrap(Box::new(move |e: JsValue| {
-                let _ = reject_fn.call1(&JsValue::UNDEFINED, &e);
-            }) as Box<dyn FnMut(JsValue)>);
-            let _ = promise.then(&on_ok);
-            let _ = promise.catch(&on_err);
-            holders.borrow_mut().push(on_ok);
-            holders.borrow_mut().push(on_err);
-            return;
-        };
-
         let resolve_fn = js_sys::Function::from(resolve.clone());
         let reject_fn = js_sys::Function::from(reject.clone());
-        let window_for_success = window.clone();
-        let scheduled_for_success = scheduled.clone();
-        let holders_for_success = holders.clone();
-        let timeout_holder_for_success = timeout_holder.clone();
-        let on_ok = Closure::wrap(Box::new(move |value: JsValue| {
-            if let Some(id) = scheduled_for_success.take() {
-                window_for_success.clear_timeout_with_handle(id);
-            }
-            timeout_holder_for_success.borrow_mut().take();
-            holders_for_success.borrow_mut().clear();
-            let _ = resolve_fn.call1(&JsValue::UNDEFINED, &value);
-        }) as Box<dyn FnMut(JsValue)>);
 
-        let window_for_fail = window.clone();
-        let scheduled_for_fail = scheduled.clone();
-        let holders_for_fail = holders.clone();
-        let timeout_holder_for_fail = timeout_holder.clone();
-        let on_err = Closure::wrap(Box::new(move |err: JsValue| {
-            if let Some(id) = scheduled_for_fail.take() {
-                window_for_fail.clear_timeout_with_handle(id);
-            }
-            timeout_holder_for_fail.borrow_mut().take();
-            holders_for_fail.borrow_mut().clear();
-            let _ = reject_fn.call1(&JsValue::UNDEFINED, &err);
-        }) as Box<dyn FnMut(JsValue)>);
+        let on_ok = {
+            let window = window.clone();
+            let scheduled = scheduled.clone();
+            let finished = finished.clone();
+            let defer_drop = defer_drop.clone();
+            Closure::wrap(Box::new(move |value: JsValue| {
+                if finished.replace(true) {
+                    return;
+                }
+                if let Some(id) = scheduled.take() {
+                    window.clear_timeout_with_handle(id);
+                }
+                defer_drop();
+                let _ = resolve_fn.call1(&JsValue::UNDEFINED, &value);
+            }) as Box<dyn FnMut(JsValue)>)
+        };
 
-        let _ = promise.then(&on_ok);
-        let _ = promise.catch(&on_err);
+        let on_err = {
+            let window = window.clone();
+            let scheduled = scheduled.clone();
+            let finished = finished.clone();
+            let defer_drop = defer_drop.clone();
+            Closure::wrap(Box::new(move |err: JsValue| {
+                if finished.replace(true) {
+                    return;
+                }
+                if let Some(id) = scheduled.take() {
+                    window.clear_timeout_with_handle(id);
+                }
+                defer_drop();
+                let _ = reject_fn.call1(&JsValue::UNDEFINED, &err);
+            }) as Box<dyn FnMut(JsValue)>)
+        };
+
+        let _ = promise.then2(&on_ok, &on_err);
         holders.borrow_mut().push(on_ok);
         holders.borrow_mut().push(on_err);
 
         let timeout_abort = abort.cloned();
         let timeout_reject = reject.clone();
-        let timeout_holder_for_timeout = timeout_holder.clone();
+        let timeout_finished = finished.clone();
+        let timeout_scheduled = scheduled.clone();
+        let timeout_defer = defer_drop.clone();
         let timeout_cb = Closure::wrap(Box::new(move || {
+            if timeout_finished.replace(true) {
+                return;
+            }
+            timeout_scheduled.take();
             if let Some(ctrl) = timeout_abort.as_ref() {
                 ctrl.abort();
             }
+            timeout_defer();
             let err = js_sys::Error::new(&format!("libfw request timed out after {ms}ms"));
-            timeout_holder_for_timeout.borrow_mut().take();
             let _ = timeout_reject.call1(&JsValue::UNDEFINED, &err.into());
         }) as Box<dyn FnMut()>);
-        let timer_id = window
-            .set_timeout_with_callback_and_timeout_and_arguments_0(
-                timeout_cb.as_ref().unchecked_ref(),
-                ms as i32,
-            )
-            .expect("setTimeout callback should be registered");
-        scheduled.set(Some(timer_id));
-        timeout_holder.borrow_mut().replace(timeout_cb);
+
+        if let Ok(timer_id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            timeout_cb.as_ref().unchecked_ref(),
+            ms as i32,
+        ) {
+            scheduled.set(Some(timer_id));
+            timeout_holder.borrow_mut().replace(timeout_cb);
+        }
     })
 }
 
@@ -214,42 +276,18 @@ where
     Ok(())
 }
 
-/// POST `body` to `url` via `XMLHttpRequest`, resolving with the HTTP status.
-///
-/// `fetch` cannot observe upload progress, so a slow-but-active upload on a
-/// low-bandwidth link would be killed by a wall-clock timeout. XHR exposes
-/// `upload.onprogress`, which lets us implement a **no-progress** timeout: a
-/// rolling deadline that is pushed forward on every upload/response progress
-/// tick, and only a transfer that has stalled for `timeout_ms` (nothing
-/// moving) is aborted.
-///
-/// `header_pairs` is copied onto the XHR (XHR cannot consume a `Headers`
-/// object). When `on_progress` is set it is invoked on every upload progress
-/// tick with `(loaded, total)` bytes, so the engine can report **wire-level**
-/// progress in real time instead of jumping per completed chunk. The promise
 /// The body of an upload request.
 ///
-/// A chunk that needs compressing must exist in WASM memory, but a chunk that
-/// is sent as-is does not: the JS layer can hand over a `Blob` view of the
-/// `File` itself, which the browser streams straight from disk. That avoids
-/// every intermediate copy (`Blob` → `ArrayBuffer` → WASM `Vec<u8>` → a fresh
-/// `Uint8Array` for XHR) *and* is measurably faster on the wire: the same bytes
-/// uploaded as a `Blob` ran at ~46 MiB/s against ~22 MiB/s as a `Uint8Array`
-/// (8 MiB bodies, loopback, sequential XHR).
+/// Compressed chunks live in WASM memory and are wrapped in a `Blob` before
+/// calling `xhr.send`; uncompressed chunks are handed over as a `File.slice`
+/// `Blob` view so the browser streams directly from disk without copying into
+/// JS or WASM memory.
 pub enum XhrBody<'a> {
     /// Bytes living in WASM linear memory (compressed payloads, empty bodies).
-    ///
-    /// Sent **through a `Blob`**, not as a `Uint8Array`. `send(u8_array)` makes
-    /// Chromium copy the bytes into blob storage on *every* request, and that
-    /// copy — not compression — is what dominated a compressed upload:
-    /// measured on loopback with identical 4 MiB bodies, `send(Uint8Array)` ran
-    /// at **21.9 MiB/s** against **135.8 MiB/s** for the same bytes wrapped in
-    /// a `Blob` (8 sequential XHRs, same server, same request count). Wrapping
-    /// is one allocation that owns the bytes, so the per-request copy
-    /// disappears; `Content-Length` still comes from the blob size.
+    /// Wrapped in a `Blob` for `xhr.send` so the browser owns the bytes once
+    /// without per-request typed-array copying.
     Bytes(&'a [u8]),
-    /// A JS `Blob` (typically a `File.slice`) sent as-is, without ever being
-    /// materialized in JS or WASM.
+    /// A JS `Blob` (typically a `File.slice`) streamed directly by the browser.
     Blob(&'a web_sys::Blob),
 }
 
@@ -257,33 +295,34 @@ pub enum XhrBody<'a> {
 fn xhr_send(xhr: &XmlHttpRequest, body: &XhrBody<'_>) -> Result<(), JsValue> {
     match body {
         XhrBody::Bytes(bytes) => {
-            // Wrap the slice in a `Blob` instead of handing XHR a
-            // `Uint8Array`. The copy into JS memory below is unavoidable (the
-            // bytes come from WASM and XHR is asynchronous, so a `view` could
-            // outlive its allocation), but it happens **once**; sending the
-            // array directly makes Chromium copy it again into blob storage per
-            // request, which is the cost being removed.
             let arr = js_sys::Uint8Array::new_with_length(bytes.len() as u32);
             arr.copy_from(bytes);
             let blob = web_sys::Blob::new_with_u8_array_sequence(&js_sys::Array::of1(&arr))?;
             xhr.send_with_opt_blob(Some(&blob))
         }
-        // `send_with_opt_blob` keeps the browser in charge of reading the file
-        // (and of setting Content-Length from the Blob's size).
         XhrBody::Blob(blob) => xhr.send_with_opt_blob(Some(blob)),
     }
 }
 
+/// Result of an `XMLHttpRequest` POST: HTTP status code and optional
+/// `Retry-After` delay parsed from response headers.
+pub struct XhrResponse {
+    pub status: u16,
+    pub retry_after_ms: Option<u32>,
+}
+
 /// `XMLHttpRequest`-based POST that only fails after `timeout_ms` without
-/// progress; resolves with the HTTP status (u16 as f64) and rejects on network
-/// error or no-progress timeout.
-pub fn xhr_post(
+/// progress (when `timeout_ms > 0`). Registers with `control` so
+/// [`TaskControl::cancel`] aborts the request immediately.
+pub async fn xhr_post(
     url: &str,
     header_pairs: &[(String, String)],
     body: XhrBody<'_>,
     timeout_ms: u32,
+    control: &TaskControl,
     on_progress: Option<Rc<dyn Fn(u64, u64)>>,
-) -> Result<js_sys::Promise, LibfwError> {
+) -> Result<XhrResponse, LibfwError> {
+    control.check()?;
     let xhr = XmlHttpRequest::new()
         .map_err(|e| LibfwError::Js(format!("XmlHttpRequest::new failed: {e:?}")))?;
     xhr.open_with_async("POST", url, true)
@@ -298,37 +337,34 @@ pub fn xhr_post(
         .upload()
         .map_err(|e| LibfwError::Js(format!("xhr.upload() failed: {e:?}")))?;
 
-    // Rolling deadline (ms epoch). Anything that moves data refreshes it.
-    let deadline: Rc<Cell<f64>> = Rc::new(Cell::new(js_sys::Date::now()));
-    // True once the promise has settled (resolve or reject) — guards against
-    // double-settling from racing event handlers / the watchdog.
+    let _abort_guard = {
+        let xhr = xhr.clone();
+        control.register_abort(move || {
+            let _ = xhr.abort();
+        })
+    };
+
+    // Rolling monotonic deadline (ms). Any upload/response progress refreshes it.
+    let deadline: Rc<Cell<f64>> = Rc::new(Cell::new(now_ms()));
     let finished: Rc<Cell<bool>> = Rc::new(Cell::new(false));
-    let watchdog_id: Rc<Cell<i32>> = Rc::new(Cell::new(0));
-    // All event closures must stay alive until the request settles; the
-    // settle path clears this to release them (no per-chunk leaks).
+    let watchdog_id: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
     let holders: Rc<RefCell<Vec<Closure<dyn FnMut()>>>> = Rc::new(RefCell::new(Vec::new()));
-    // The upload-progress handler has a different closure signature, so it
-    // gets its own holder (cleared on the same settle paths as `holders`).
     let progress_holder: Rc<RefCell<Option<Closure<dyn FnMut(web_sys::ProgressEvent)>>>> =
         Rc::new(RefCell::new(None));
 
-    // Tear the request down when it settles.
-    //
-    // Two steps, in this order, and neither is optional:
-    //  1. detach every handler, so a `progress` / `readystatechange` event that
-    //     is already queued can no longer reach a closure;
-    //  2. drop the closures on a later task, never from inside one of them —
-    //     freeing a closure while its own JS function is on the stack makes the
-    //     next dispatch land on freed memory, which surfaces as
-    //     "closure invoked recursively or after being dropped" (seen under a
-    //     slow link where upload-progress events queue up behind the settle).
+    // Detach all handlers immediately and defer closure drops via setTimeout(0)
+    // so a live closure is never freed while still on the JS call stack.
     let release: Rc<dyn Fn()> = {
         let xhr = xhr.clone();
         let upload = upload.clone();
         let window = window.clone();
         let holders = holders.clone();
         let progress_holder = progress_holder.clone();
+        let watchdog_id = watchdog_id.clone();
         Rc::new(move || {
+            if let Some(id) = watchdog_id.take() {
+                window.clear_interval_with_handle(id);
+            }
             xhr.set_onreadystatechange(None);
             let target: &XmlHttpRequestEventTarget = xhr.unchecked_ref();
             target.set_onerror(None);
@@ -357,60 +393,56 @@ pub fn xhr_post(
         let on_progress = on_progress.clone();
         let resolve = resolve.clone();
         let reject = reject.clone();
-        let timeout_ms = timeout_ms;
 
-        // No-progress watchdog: polls the deadline every 500 ms and aborts +
-        // rejects when nothing has moved for `timeout_ms`.
-        let watchdog = {
-            let xhr = xhr.clone();
-            let window = window.clone();
-            let deadline = deadline.clone();
-            let finished = finished.clone();
-            let watchdog_id = watchdog_id.clone();
-            let reject = reject.clone();
-            let release = release.clone();
-            Closure::wrap(Box::new(move || {
-                if finished.get() {
-                    return;
+        // No-progress watchdog: only armed when `timeout_ms > 0`.
+        if timeout_ms > 0 {
+            let watchdog = {
+                let xhr = xhr.clone();
+                let deadline = deadline.clone();
+                let finished = finished.clone();
+                let reject = reject.clone();
+                let release = release.clone();
+                Closure::wrap(Box::new(move || {
+                    if finished.get() {
+                        return;
+                    }
+                    if now_ms() - deadline.get() > timeout_ms as f64 {
+                        finished.set(true);
+                        release();
+                        let _ = xhr.abort();
+                        let _ = reject.call1(
+                            &JsValue::NULL,
+                            &JsValue::from_str(&format!(
+                                "libfw upload stalled for {timeout_ms}ms (no progress)"
+                            )),
+                        );
+                    }
+                }) as Box<dyn FnMut()>)
+            };
+            match window.set_interval_with_callback_and_timeout_and_arguments_0(
+                watchdog.as_ref().unchecked_ref(),
+                500,
+            ) {
+                Ok(id) => {
+                    watchdog_id.set(Some(id));
+                    holders.borrow_mut().push(watchdog);
                 }
-                if js_sys::Date::now() - deadline.get() > timeout_ms as f64 {
+                Err(e) => {
                     finished.set(true);
-                    window.clear_interval_with_handle(watchdog_id.get());
-                    release();
-                    let _ = xhr.abort();
                     let _ = reject.call1(
                         &JsValue::NULL,
-                        &JsValue::from_str(&format!(
-                            "libfw upload stalled for {timeout_ms}ms (no progress)"
-                        )),
+                        &JsValue::from_str(&format!("libfw setInterval failed: {e:?}")),
                     );
+                    return;
                 }
-            }) as Box<dyn FnMut()>)
-        };
-        let id = match window.set_interval_with_callback_and_timeout_and_arguments_0(
-            watchdog.as_ref().unchecked_ref(),
-            500,
-        ) {
-            Ok(id) => id,
-            Err(e) => {
-                let _ = reject.call1(
-                    &JsValue::NULL,
-                    &JsValue::from_str(&format!("libfw setInterval failed: {e:?}")),
-                );
-                return;
             }
-        };
-        watchdog_id.set(id);
-        holders.borrow_mut().push(watchdog);
+        }
 
-        // Upload body progress: refresh the no-progress deadline and, when a
-        // callback was supplied, report wire-level progress (`loaded` bytes
-        // of `total` have been handed to the network stack).
         let on_upload_progress = {
             let deadline = deadline.clone();
             let on_progress = on_progress.clone();
             Closure::wrap(Box::new(move |ev: web_sys::ProgressEvent| {
-                deadline.set(js_sys::Date::now());
+                deadline.set(now_ms());
                 if let Some(cb) = &on_progress {
                     cb(ev.loaded() as u64, ev.total() as u64);
                 }
@@ -420,14 +452,10 @@ pub fn xhr_post(
         upload_target.set_onprogress(Some(on_upload_progress.as_ref().unchecked_ref()));
         *progress_holder.borrow_mut() = Some(on_upload_progress);
 
-        // Response phase: refresh the deadline once headers/body start
-        // arriving, and settle when the request is DONE.
         let on_readystatechange = {
             let xhr = xhr.clone();
-            let window = window.clone();
             let deadline = deadline.clone();
             let finished = finished.clone();
-            let watchdog_id = watchdog_id.clone();
             let resolve = resolve.clone();
             let reject = reject.clone();
             let release = release.clone();
@@ -437,13 +465,10 @@ pub fn xhr_post(
                 }
                 let state = xhr.ready_state();
                 if state >= 2 {
-                    deadline.set(js_sys::Date::now());
+                    deadline.set(now_ms());
                 }
                 if state == 4 {
                     finished.set(true);
-                    window.clear_interval_with_handle(watchdog_id.get());
-                    // Detach before reporting: the status is already known, and
-                    // a queued progress event must not run a dropped closure.
                     release();
                     let status = xhr.status().unwrap_or(0);
                     if status > 0 {
@@ -460,11 +485,8 @@ pub fn xhr_post(
         xhr.set_onreadystatechange(Some(on_readystatechange.as_ref().unchecked_ref()));
         holders.borrow_mut().push(on_readystatechange);
 
-        // Network error.
         let on_error = {
-            let window = window.clone();
             let finished = finished.clone();
-            let watchdog_id = watchdog_id.clone();
             let reject = reject.clone();
             let release = release.clone();
             Closure::wrap(Box::new(move || {
@@ -472,7 +494,6 @@ pub fn xhr_post(
                     return;
                 }
                 finished.set(true);
-                window.clear_interval_with_handle(watchdog_id.get());
                 release();
                 let _ = reject.call1(&JsValue::NULL, &JsValue::from_str("libfw upload network error"));
             }) as Box<dyn FnMut()>)
@@ -481,12 +502,8 @@ pub fn xhr_post(
         xhr_target.set_onerror(Some(on_error.as_ref().unchecked_ref()));
         holders.borrow_mut().push(on_error);
 
-        // Abort (only reachable when the watchdog already rejected, thanks to
-        // the `finished` guard).
         let on_abort = {
-            let window = window.clone();
             let finished = finished.clone();
-            let watchdog_id = watchdog_id.clone();
             let reject = reject.clone();
             let release = release.clone();
             Closure::wrap(Box::new(move || {
@@ -494,7 +511,6 @@ pub fn xhr_post(
                     return;
                 }
                 finished.set(true);
-                window.clear_interval_with_handle(watchdog_id.get());
                 release();
                 let _ = reject.call1(&JsValue::NULL, &JsValue::from_str("libfw upload aborted"));
             }) as Box<dyn FnMut()>)
@@ -502,9 +518,8 @@ pub fn xhr_post(
         xhr_target.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
         holders.borrow_mut().push(on_abort);
 
-        // Fire the request: either the WASM-side bytes (compressed payloads)
-        // or a Blob the browser streams straight out of the file.
         if let Err(e) = xhr_send(&xhr, &body) {
+            finished.set(true);
             release();
             let _ = reject.call1(
                 &JsValue::NULL,
@@ -513,14 +528,34 @@ pub fn xhr_post(
         }
     });
 
-    Ok(promise)
+    let status = JsFuture::from(promise)
+        .await
+        .map_err(|e| {
+            if control.is_cancelled() {
+                LibfwError::Cancelled
+            } else {
+                LibfwError::Network(format!("upload request failed: {}", js_value_string(&e)))
+            }
+        })?
+        .as_f64()
+        .unwrap_or(0.0) as u16;
+    let retry_after_ms = xhr
+        .get_response_header("retry-after")
+        .ok()
+        .flatten()
+        .and_then(|v| parse_retry_after_ms(&v));
+    Ok(XhrResponse {
+        status,
+        retry_after_ms,
+    })
 }
 
 /// Header map helper: `Authorization: Bearer <token>` plus the protocol
-/// handshake and optional `Accept-Encoding` / zrip level.
+/// handshake and optional `x-libfw-accept-compress` / zrip level.
 ///
-/// `level` is only sent when `accept_zrip` is true (a level without a zrip
-/// request is meaningless — and identity responses never echo one).
+/// Uses `x-libfw-accept-compress: zrip` rather than `Accept-Encoding` because
+/// browsers silently strip `Accept-Encoding` as a Fetch-forbidden header.
+/// `level` is only sent when `accept_zrip` is true.
 pub fn auth_headers(token: &str, accept_zrip: bool, level: Option<i32>) -> Result<Headers, LibfwError> {
     let headers = Headers::new()
         .map_err(|e| LibfwError::Js(format!("Headers::new failed: {e:?}")))?;
@@ -537,8 +572,8 @@ pub fn auth_headers(token: &str, accept_zrip: bool, level: Option<i32>) -> Resul
         .map_err(|e| LibfwError::Js(format!("set protocol header failed: {e:?}")))?;
     if accept_zrip {
         headers
-            .set("Accept-Encoding", "zrip")
-            .map_err(|e| LibfwError::Js(format!("set Accept-Encoding failed: {e:?}")))?;
+            .set(libfw_core::HEADER_ACCEPT_COMPRESS, "zrip")
+            .map_err(|e| LibfwError::Js(format!("set accept-compress header failed: {e:?}")))?;
         if let Some(l) = level {
             headers
                 .set(libfw_core::HEADER_COMPRESS_LEVEL, &l.to_string())
@@ -548,27 +583,56 @@ pub fn auth_headers(token: &str, accept_zrip: bool, level: Option<i32>) -> Resul
     Ok(headers)
 }
 
-/// Fetch the server's capability advertisement (`GET /capabilities`).
+/// Fetch the server's capability advertisement (`GET /capabilities`) with
+/// retries on transient failures.
 ///
-/// The endpoint is public by design (no credentials needed — the payload is
-/// a non-sensitive contract for adaptive clients). A `404` means the server
+/// The endpoint is public (no credentials needed). A `404` means the server
 /// does not serve the route; the caller decides how to fall back.
 pub async fn fetch_capabilities(
     base_url: &str,
-    timeout_ms: u32,
+    config: &ClientConfig,
+    control: &TaskControl,
 ) -> Result<libfw_core::Capabilities, LibfwError> {
     let url = format!("{}/capabilities", base_url.trim_end_matches('/'));
-    let headers = Headers::new()
-        .map_err(|e| LibfwError::Js(format!("Headers::new failed: {e:?}")))?;
-    let (req, ctrl) = request(&url, "GET", &headers, None)?;
-    let resp = fetch(&req, timeout_ms, &ctrl).await?;
-    let status = resp.status();
-    if status != 200 {
-        return Err(LibfwError::Http { status, url });
+    let mut attempts = 0u32;
+    loop {
+        control.wait_ready().await?;
+        control.check()?;
+        let headers = Headers::new()
+            .map_err(|e| LibfwError::Js(format!("Headers::new failed: {e:?}")))?;
+        let (req, ctrl) = request(&url, "GET", &headers, None)?;
+        let _guard = register_abort(control, &ctrl);
+        let res = async {
+            let resp = fetch(&req, config.timeout_ms, &ctrl)
+                .await
+                .map_err(|e| (e, None))?;
+            let status = resp.status();
+            if status != 200 {
+                let ra = response_retry_after_ms(&resp);
+                return Err((LibfwError::Http { status, url: url.clone() }, ra));
+            }
+            let body = read_all(&resp, config.timeout_ms, &ctrl)
+                .await
+                .map_err(|e| (e, None))?;
+            serde_json::from_slice(&body)
+                .map_err(|e| (LibfwError::Protocol(format!("bad /capabilities JSON: {e}")), None))
+        }
+        .await;
+        match res {
+            Ok(caps) => return Ok(caps),
+            Err((e, retry_after)) => {
+                if control.is_cancelled() {
+                    return Err(LibfwError::Cancelled);
+                }
+                if !e.is_retryable() || attempts >= config.max_retries {
+                    return Err(e);
+                }
+                let delay = config.retry_delay_ms(attempts, retry_after);
+                attempts += 1;
+                sleep_ms(delay).await;
+            }
+        }
     }
-    let body = read_all(&resp, timeout_ms, &ctrl).await?;
-    serde_json::from_slice(&body)
-        .map_err(|e| LibfwError::Protocol(format!("bad /capabilities JSON: {e}")))
 }
 
 /// Percent-encode a virtual path for use in a URL, preserving `/`.

@@ -103,12 +103,21 @@ pub struct PathValidator {
     /// When true, `allowed_paths` are treated as raw string prefixes with
     /// no segment-boundary normalization. Defaults to `false`.
     pub raw_prefix_match: bool,
+    /// Optional clock-skew leeway in seconds applied when checking `exp`.
+    /// Defaults to `0`.
+    pub leeway_secs: u64,
 }
 
 impl PathValidator {
     /// Creates a validator with segment-boundary path matching.
     pub fn new() -> Self {
         PathValidator::default()
+    }
+
+    /// Sets the clock-skew leeway in seconds for token expiration checks.
+    pub fn with_leeway_secs(mut self, secs: u64) -> Self {
+        self.leeway_secs = secs;
+        self
     }
 }
 
@@ -119,10 +128,22 @@ impl Validator for PathValidator {
         path: &str,
         action: Action,
     ) -> Result<(), AuthError> {
-        if claims.is_expired(now_epoch_seconds()) {
+        let now = now_epoch_seconds();
+        let effective_now = if now == i64::MAX {
+            i64::MAX
+        } else {
+            now.saturating_sub(self.leeway_secs.min(i64::MAX as u64) as i64)
+        };
+        if claims.is_expired(effective_now) {
             return Err(AuthError::Expired);
         }
         if !claims.has_permission(action.required_permission()) {
+            return Err(AuthError::Forbidden {
+                path: path.to_string(),
+                action,
+            });
+        }
+        if has_unsafe_path_syntax(path) {
             return Err(AuthError::Forbidden {
                 path: path.to_string(),
                 action,
@@ -146,6 +167,24 @@ impl Validator for PathValidator {
     }
 }
 
+/// Rejects NUL bytes, backslashes, `..` traversal segments, and Windows drive
+/// prefixes (e.g. `C:`) so authorization cannot be bypassed via path syntax.
+fn has_unsafe_path_syntax(path: &str) -> bool {
+    if path.contains('\0') || path.contains('\\') {
+        return true;
+    }
+    for seg in path.split('/') {
+        if seg == ".." {
+            return true;
+        }
+        let bytes = seg.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return true;
+        }
+    }
+    false
+}
+
 /// Segment-boundary prefix match for a path against a list of prefixes.
 ///
 /// Normalizes a leading `/` so `/docs`, `docs` and `docs/` are equivalent.
@@ -166,12 +205,13 @@ fn path_matches_any(path: &str, prefixes: &[String]) -> bool {
     })
 }
 
-/// Current unix time in seconds.
+/// Current unix time in seconds. Fails closed (`i64::MAX`) if the system clock
+/// is before the Unix epoch.
 fn now_epoch_seconds() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -262,5 +302,39 @@ mod tests {
         assert!(!c.is_expired(99));
         assert!(c.is_expired(100));
         assert!(c.is_expired(101));
+    }
+
+    #[test]
+    fn rejects_traversal_backslash_and_drive_prefixes() {
+        let v = PathValidator::new();
+        let c = claims(&[Permission::Read], &["/docs", "/"], None);
+        for bad in [
+            "/docs/../secret.txt",
+            "docs/..\\other\\secret.txt",
+            "/docs/sub\\file.txt",
+            "C:/docs/a.txt",
+            "/docs/D:/evil",
+            "/docs/a\0b",
+        ] {
+            assert!(
+                matches!(v.validate(&c, bad, Action::Read), Err(AuthError::Forbidden { .. })),
+                "expected Forbidden for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn leeway_secs_allows_small_clock_skew() {
+        let now = now_epoch_seconds();
+        let recently_expired = claims(&[Permission::Read], &["/docs"], Some(now - 5));
+        let strict = PathValidator::new();
+        assert!(matches!(
+            strict.validate(&recently_expired, "/docs/a.txt", Action::Read),
+            Err(AuthError::Expired)
+        ));
+        let tolerant = PathValidator::new().with_leeway_secs(10);
+        assert!(tolerant
+            .validate(&recently_expired, "/docs/a.txt", Action::Read)
+            .is_ok());
     }
 }

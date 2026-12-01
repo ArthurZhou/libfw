@@ -172,13 +172,10 @@ impl Callbacks {
     }
 
     /// Ask JS to hand back a `Blob` view of `length` bytes of the upload file
-    /// `path` starting at `offset` — without reading a single byte into JS or
-    /// WASM.
+    /// `path` starting at `offset`, without copying into JS or WASM memory.
     ///
-    /// Used on the pass-through path (`compress: false`): the chunk only has to
-    /// reach `XMLHttpRequest`, which streams a `Blob` from the file itself.
-    /// Measured on loopback, uploading 8 MiB bodies as a `Blob` ran at
-    /// ~46 MiB/s against ~22 MiB/s for the same bytes as a `Uint8Array`.
+    /// Used on the pass-through path (`compress: false`) so `XMLHttpRequest`
+    /// streams the `Blob` directly from the underlying `File`.
     pub async fn read_file_blob(
         &self,
         path: &str,

@@ -67,8 +67,8 @@ pub use libfw_core::pathmap::MountPathCodec;
 pub use libfw_core::pathmap::EncryptedPathCodec;
 use libfw_core::{protocol_compatible, protocol_header_value, DEFAULT_MAX_UPLOAD_SIZE, HEADER_PROTOCOL};
 pub use libfw_core::{
-    HEADER_COMPRESS, HEADER_COMPRESS_LEVEL, HEADER_FILE_META, HEADER_FINAL, HEADER_OFFSET,
-    HEADER_SESSION, HEADER_SESSION_STATUS,
+    HEADER_ACCEPT_COMPRESS, HEADER_COMPRESS, HEADER_COMPRESS_LEVEL, HEADER_FILE_META, HEADER_FINAL,
+    HEADER_OFFSET, HEADER_SESSION, HEADER_SESSION_STATUS,
 };
 
 /// Error resolving a client-supplied (shadow) path to a real storage path.
@@ -291,7 +291,7 @@ impl ServerStateBuilder {
     /// [`ServerState::resolve_client_path`] (which also authorizes the
     /// real path) and encode outbound paths via
     /// [`ServerState::expose_path`]. See [`MountPathCodec`] for readable
-    /// aliases and [`EncryptedPathCodec`] for opaque encrypted paths
+    /// aliases and `EncryptedPathCodec` for opaque encrypted paths
     /// (`libfw-core/path-encrypt` feature).
     pub fn path_codec(mut self, codec: impl PathCodec) -> Self {
         self.path_codec = Some(Arc::new(codec));
@@ -323,9 +323,21 @@ impl ServerStateBuilder {
     /// Zrip level range for downloads: validates/clamps the
     /// `x-libfw-compress-level` request header and echoes the actual level.
     ///
+    /// Out-of-range bounds are clamped to `ZRIP_MIN_LEVEL..=ZRIP_MAX_LEVEL`.
     /// `None` (default) ignores the header, so every zrip download uses
     /// [`ZRIP_DEFAULT_LEVEL`](libfw_core::ZRIP_DEFAULT_LEVEL).
-    pub fn zrip_levels(mut self, levels: ZripLevels) -> Self {
+    pub fn zrip_levels(mut self, mut levels: ZripLevels) -> Self {
+        levels.min = levels
+            .min
+            .clamp(libfw_core::ZRIP_MIN_LEVEL, libfw_core::ZRIP_MAX_LEVEL);
+        levels.max = levels
+            .max
+            .clamp(libfw_core::ZRIP_MIN_LEVEL, libfw_core::ZRIP_MAX_LEVEL);
+        if levels.min > levels.max {
+            levels.min = libfw_core::ZRIP_MIN_LEVEL;
+            levels.max = libfw_core::ZRIP_MAX_LEVEL;
+        }
+        levels.default = levels.default.clamp(levels.min, levels.max);
         self.zrip_levels = Some(levels);
         self
     }
@@ -480,10 +492,14 @@ pub fn router(state: Arc<ServerState>) -> Router {
 
 /// Normalize and validate a virtual path from the URL.
 ///
-/// Rejects absolute paths, `..` segments, NUL bytes and empty segments.
+/// Rejects absolute paths, `..` segments, NUL bytes, backslashes, Windows
+/// drive prefixes (e.g. `C:`), and empty segments.
 pub fn validate_rel_path(path: &str) -> Result<String, &'static str> {
     if path.contains('\0') {
         return Err("path contains NUL byte");
+    }
+    if path.contains('\\') {
+        return Err("path must not contain backslashes");
     }
     if path.starts_with('/') {
         return Err("path must be relative");
@@ -494,6 +510,10 @@ pub fn validate_rel_path(path: &str) -> Result<String, &'static str> {
             "" | "." => {}
             ".." => return Err("path escapes the mount root"),
             seg => {
+                let bytes = seg.as_bytes();
+                if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                    return Err("path must not contain drive prefixes");
+                }
                 if !out.is_empty() {
                     out.push('/');
                 }
@@ -591,5 +611,14 @@ mod path_tests {
         }
         let real = decode_compound(&RootCodec, "mnt/file.txt").unwrap();
         assert_eq!(real, "file.txt");
+    }
+
+    #[test]
+    fn validate_rel_path_rejects_backslash_and_drive_prefix() {
+        assert!(crate::validate_rel_path("docs/..\\secret.txt").is_err());
+        assert!(crate::validate_rel_path("docs\\a.txt").is_err());
+        assert!(crate::validate_rel_path("C:/secret.txt").is_err());
+        assert!(crate::validate_rel_path("docs/D:/secret.txt").is_err());
+        assert_eq!(crate::validate_rel_path("docs/a.txt").unwrap(), "docs/a.txt");
     }
 }

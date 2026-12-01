@@ -6,19 +6,18 @@ pub const CHUNK_SIZE: u64 = 2 * 1024 * 1024;
 /// Constant sliding-window size for streaming (64 KiB).
 pub const STREAM_BUF_SIZE: usize = 64 * 1024;
 
-/// Maximum default concurrent in-flight HTTP transfers in the WASM engine.
+/// Default cross-file concurrency bound (maximum files transferred in parallel).
 ///
-/// Used both as the cross-file fan-out bound and as the global permit-pool
-/// size that caps the TOTAL number of parallel chunk/range requests.
+/// The client's total in-flight HTTP request budget is
+/// `concurrency × max(upload_window, download_window)`.
 pub const DEFAULT_CONCURRENCY: usize = 4;
 
 /// Default in-flight chunk window for a single file's upload.
 ///
 /// A per-file streaming bound: one file schedules up to `upload_window`
-/// chunk tasks at once, each of which then acquires a global permit before
-/// sending, so the TOTAL in-flight HTTP requests never exceed
-/// [`DEFAULT_CONCURRENCY`]. The window keeps a file's read/compress pipeline
-/// saturated on high-latency links without exceeding the global cap.
+/// chunk tasks at once, keeping the read/compress pipeline saturated on
+/// high-latency links. The total in-flight HTTP request budget across all
+/// files is `concurrency × max(upload_window, download_window)`.
 pub const DEFAULT_UPLOAD_WINDOW: usize = 8;
 
 /// Default in-flight chunk window for a single file's **download**.
@@ -59,6 +58,14 @@ pub const DEFAULT_MAX_UPLOAD_SIZE: u64 = 100 * 1024 * 1024 * 1024;
 /// name (e.g. `zrip`). Mirrored by `Content-Encoding` when applicable.
 pub const HEADER_COMPRESS: &str = "x-libfw-compress";
 
+/// HTTP request header advertising client support for libfw download compression.
+///
+/// Preferred over `Accept-Encoding` so browser clients (where `Accept-Encoding`
+/// is a forbidden Fetch header) and intermediaries can negotiate `zrip` cleanly.
+/// Value is a [`CompressionFormat`](crate::compress::CompressionFormat) name
+/// (e.g. `zrip`).
+pub const HEADER_ACCEPT_COMPRESS: &str = "x-libfw-accept-compress";
+
 /// HTTP header carrying the requested zrip compression level.
 ///
 /// Sent by the client on both upload and download; on download the server
@@ -67,8 +74,8 @@ pub const HEADER_COMPRESS: &str = "x-libfw-compress";
 /// Absent → the server's default level.
 pub const HEADER_COMPRESS_LEVEL: &str = "x-libfw-compress-level";
 
-/// HTTP header carrying JSON-encoded [`FileMeta`](crate::metadata::FileMeta)
-/// for an upload or download.
+/// HTTP header carrying base64-encoded UTF-8 JSON
+/// [`FileMeta`](crate::metadata::FileMeta) for an upload.
 pub const HEADER_FILE_META: &str = "x-libfw-file-meta";
 
 /// HTTP header carrying the byte offset to resume an interrupted upload.
@@ -106,9 +113,9 @@ pub const HEADER_SESSION: &str = "x-libfw-session";
 /// uses this to compute which blocks are still missing and re-send only
 /// those — a BitTorrent-style "only retransmit the broken parts" resume.
 ///
-/// Absent → the server writes nothing for the empty probe body and returns
-/// an empty range set, which degrades to a full re-send (idempotent
-/// positional writes make that correct too).
+/// When the storage backend does not report received ranges, the server
+/// returns an empty range set, causing the client to re-send all chunks
+/// (idempotent positional writes make that safe).
 pub const HEADER_SESSION_STATUS: &str = "x-libfw-session-status";
 
 /// HTTP header carrying the (optional) transfer version handshake.

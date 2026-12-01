@@ -11,11 +11,11 @@
 //!
 //! * [`ClientConfig`] — the same knobs (concurrency, windows, chunk size,
 //!   retries, timeouts, `auto_tune`, compression policy).
-//! * The same adaptive tuning engine, so "good vs. bad
-//!   network" behaviour is identical to the SDK: it ramps the per-file
-//!   window, cross-file concurrency and chunk size against the server's
-//!   advertised limits and settles where the link saturates. The settle is
-//!   remembered in memory and reused by the next transfer of this client.
+//! * The same adaptive tuning engine, so network adaptation matches the SDK: it
+//!   ramps the per-file window and cross-file concurrency against the server's
+//!   advertised limits, derives chunk size from measured throughput and
+//!   latency, and settles where the link saturates. The settle is remembered
+//!   in memory and reused by subsequent transfers of this client.
 //! * `libfw-core` — headers, metadata, compression and range math.
 //!
 //! # What differs from the browser engine
@@ -50,18 +50,24 @@
 //! ```
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use libfw_core::capabilities::Capabilities;
-use libfw_core::{HEADER_COMPRESS_LEVEL, HEADER_PROTOCOL, protocol_header_value};
-use reqwest::header::{ACCEPT_ENCODING, AUTHORIZATION, HeaderMap, HeaderValue};
+use libfw_core::{
+    protocol_header_value, HEADER_ACCEPT_COMPRESS, HEADER_COMPRESS_LEVEL, HEADER_PROTOCOL,
+};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION};
 use serde::Deserialize;
 
-use crate::config::ClientConfig;
+use crate::config::{parse_retry_after_ms, ClientConfig};
 use crate::error::LibfwError;
 use crate::tune::{
-    TuneEvent, TuneParams, TunePhase, TuningEngine, TransferKind, now_ms, resolve_level,
+    now_ms, resolve_level, wall_clock_ms, TransferKind, TuneEvent, TuneParams, TunePhase,
+    TuningEngine,
 };
 
 mod download;
@@ -185,17 +191,17 @@ impl NativeClient {
 
     /// Create a client from a full [`NativeConfig`].
     pub fn with_config(cfg: NativeConfig) -> NativeClient {
-        let timeout = std::time::Duration::from_millis(cfg.client.timeout_ms as u64);
-        let http = reqwest::Client::builder()
-            .connect_timeout(timeout)
-            // "Nothing has moved for `timeout_ms`" — the same watchdog the
-            // browser engine implements — rather than a whole-transfer
-            // deadline, so a large file on a slow link is never killed just
-            // for taking a long time.
-            .read_timeout(timeout)
-            .pool_max_idle_per_host(cfg.client.concurrency.max(1) * 2)
-            .build()
-            .expect("reqwest client construction cannot fail");
+        let mut builder = reqwest::Client::builder()
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true)
+            .pool_max_idle_per_host(cfg.client.request_budget().max(1) * 2);
+        if cfg.client.timeout_ms > 0 {
+            let timeout = Duration::from_millis(cfg.client.timeout_ms as u64);
+            builder = builder.connect_timeout(timeout).read_timeout(timeout);
+        }
+        let http = builder.build().unwrap_or_else(|_| reqwest::Client::new());
         let auto_tune = cfg.client.auto_tune;
         let compress_level = cfg.client.compress_level;
         NativeClient {
@@ -241,69 +247,142 @@ impl NativeClient {
     pub async fn stat(&self, remote: &str) -> Result<RemoteStat, LibfwError> {
         validate_relative(remote)?;
         let (etag, size) = self.fetch_meta(remote).await?;
-        Ok(RemoteStat { size, etag })
+        Ok(RemoteStat {
+            size: size.unwrap_or(0),
+            etag,
+        })
     }
 
     /// Download every file under `dir` into `dest_dir`, preserving structure.
     ///
-    /// Files are fetched with up to `concurrency` concurrent transfers; each
-    /// one uses the per-file `download_window` (parallel `Range` GETs) when
-    /// the tuning engine says the link needs it.
+    /// Runs `prepare_transfer` / `finish_transfer` once at the folder level,
+    /// shares a cumulative byte counter for tuning and progress, dynamically
+    /// adjusts cross-file concurrency as `TuningEngine` ramps, and fails fast
+    /// on fatal errors.
     pub async fn download_folder(
         &self,
         dir: &str,
         dest_dir: impl AsRef<Path>,
     ) -> Result<u64, LibfwError> {
-        let files = collect_remote_files(self, dir).await?;
-        let total = files.iter().map(|f| f.size).sum();
-        let dest_dir = dest_dir.as_ref().to_path_buf();
-        let concurrency = self.effective_concurrency().max(1);
+        let params = self.prepare_transfer(TransferKind::Download).await?;
+        let outcome = async {
+            let files = collect_remote_files(self, dir).await?;
+            let total: u64 = files.iter().map(|f| f.size).sum();
+            let dest_dir = dest_dir.as_ref().to_path_buf();
+            let shared_done = Arc::new(AtomicU64::new(0));
 
-        let results: Vec<Result<u64, LibfwError>> = futures::stream::iter(files.into_iter().map(
-            |file| {
-                let dest = dest_dir.clone();
-                async move {
-                    // Keep the virtual path structure under `dest_dir`.
-                    let local = join_virtual(&dest, &file.path);
-                    self.download_file(&file.path, local).await
+            let mut pending = files.into_iter();
+            let mut in_flight = FuturesUnordered::new();
+            let mut done = 0u64;
+
+            loop {
+                let limit = self.effective_concurrency().max(1);
+                while in_flight.len() < limit {
+                    let Some(file) = pending.next() else { break };
+                    let dest = dest_dir.clone();
+                    let counter = shared_done.clone();
+                    let level = params.compress_level;
+                    in_flight.push(async move {
+                        let local = join_virtual(&dest, &file.path);
+                        self.download_file_with_counter(
+                            &file.path,
+                            &local,
+                            level,
+                            &counter,
+                            Some(total),
+                        )
+                        .await
+                    });
                 }
-            },
-        ))
-        .buffer_unordered(concurrency)
-        .collect()
-        .await;
-
-        let mut done = 0u64;
-        for result in results {
-            done = done.saturating_add(result?);
+                let Some(result) = in_flight.next().await else {
+                    break;
+                };
+                match result {
+                    Ok(moved) => done = done.saturating_add(moved),
+                    Err(e) => {
+                        self.tune_tick(
+                            shared_done.load(std::sync::atomic::Ordering::Relaxed),
+                            None,
+                            true,
+                        );
+                        return Err(e);
+                    }
+                }
+            }
+            self.emit(NativeEvent::Progress {
+                done: shared_done
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .min(total),
+                total,
+            });
+            Ok(done)
         }
-        self.emit(NativeEvent::Progress { done, total });
-        Ok(done)
+        .await;
+        self.finish_transfer(outcome.is_ok());
+        outcome
     }
 
     /// Upload `files` (local path → virtual remote path pairs).
     ///
-    /// Runs `concurrency` files in parallel; each file uses the session
-    /// protocol, so an interrupted upload resumes from the server's own
-    /// received-range report instead of re-sending everything.
+    /// Runs `prepare_transfer` / `finish_transfer` once for the batch, shares
+    /// a cumulative byte counter for tuning and progress, dynamically adjusts
+    /// cross-file concurrency as `TuningEngine` ramps, and fails fast on fatal
+    /// errors.
     pub async fn upload_files(
         &self,
         files: Vec<(PathBuf, String)>,
     ) -> Result<u64, LibfwError> {
-        let concurrency = self.effective_concurrency().max(1);
-        let results: Vec<Result<u64, LibfwError>> =
-            futures::stream::iter(files.into_iter().map(|(local, remote)| async move {
-                self.upload_file(&local, &remote).await
-            }))
-            .buffer_unordered(concurrency)
-            .collect()
-            .await;
+        let _params = self.prepare_transfer(TransferKind::Upload).await?;
+        let outcome = async {
+            // Compute cumulative total size up front so folder progress events
+            // report a single coherent denominator.
+            let mut total = 0u64;
+            for (local, _) in &files {
+                if let Ok(m) = tokio::fs::metadata(local).await {
+                    total = total.saturating_add(m.len());
+                }
+            }
+            let shared_done = Arc::new(AtomicU64::new(0));
+            let mut pending = files.into_iter();
+            let mut in_flight = FuturesUnordered::new();
+            let mut done = 0u64;
 
-        let mut done = 0u64;
-        for result in results {
-            done = done.saturating_add(result?);
+            loop {
+                let limit = self.effective_concurrency().max(1);
+                while in_flight.len() < limit {
+                    let Some((local, remote)) = pending.next() else { break };
+                    let counter = shared_done.clone();
+                    in_flight.push(async move {
+                        self.upload_file_with_counter(&local, &remote, &counter, Some(total))
+                            .await
+                    });
+                }
+                let Some(result) = in_flight.next().await else {
+                    break;
+                };
+                match result {
+                    Ok(sent) => done = done.saturating_add(sent),
+                    Err(e) => {
+                        self.tune_tick(
+                            shared_done.load(std::sync::atomic::Ordering::Relaxed),
+                            None,
+                            true,
+                        );
+                        return Err(e);
+                    }
+                }
+            }
+            self.emit(NativeEvent::Progress {
+                done: shared_done
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .min(total),
+                total,
+            });
+            Ok(done)
         }
-        Ok(done)
+        .await;
+        self.finish_transfer(outcome.is_ok());
+        outcome
     }
 
     /// Upload a whole local directory tree, mirroring its structure under
@@ -314,8 +393,12 @@ impl NativeClient {
         remote_dir: &str,
     ) -> Result<u64, LibfwError> {
         let root = local_dir.as_ref().to_path_buf();
-        let mut files = Vec::new();
-        for entry in walk_files(&root)? {
+        let walk_root = root.clone();
+        let entries = tokio::task::spawn_blocking(move || walk_files(&walk_root))
+            .await
+            .map_err(|e| LibfwError::Storage(format!("walk_files join error: {e}")))??;
+        let mut files = Vec::with_capacity(entries.len());
+        for entry in entries {
             let rel = entry
                 .strip_prefix(&root)
                 .unwrap_or(&entry)
@@ -406,7 +489,7 @@ impl NativeClient {
         let params = self
             .with_tune(|t| {
                 t.set_direction(direction);
-                t.begin_transfer(&caps, now_ms(), &static_params)
+                t.begin_transfer_at(&caps, now_ms(), wall_clock_ms(), &static_params)
             })
             .unwrap_or(static_params);
         Ok(params)
@@ -414,7 +497,9 @@ impl NativeClient {
 
     /// Feed one measurement window to the tuning engine and re-emit events.
     pub(crate) fn tune_tick(&self, done_bytes: u64, rtt_ms: Option<f64>, error: bool) {
-        if let Some(Some(event)) = self.with_tune(|t| t.tick(now_ms(), done_bytes, rtt_ms, error)) {
+        if let Some(Some(event)) =
+            self.with_tune(|t| t.tick_at(now_ms(), wall_clock_ms(), done_bytes, rtt_ms, error))
+        {
             self.emit(NativeEvent::Tuning(event));
         }
     }
@@ -434,29 +519,44 @@ impl NativeClient {
         }
     }
 
-    /// `GET /capabilities` — the server's advertised limits and codecs.
-    ///
-    /// This is a network call (the endpoint is public, no credentials
-    /// needed); [`NativeClient::capabilities`] returns the cached copy the
-    /// tuning engine loaded during the last transfer.
+    /// `GET /capabilities` — the server's advertised limits and codecs,
+    /// retrying transient failures with jittered backoff.
     pub async fn fetch_capabilities(&self) -> Result<Capabilities, LibfwError> {
         let url = format!("{}/capabilities", self.cfg.base_url.trim_end_matches('/'));
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| LibfwError::Network(e.to_string()))?;
-        let status = resp.status().as_u16();
-        if status != 200 {
-            return Err(LibfwError::Http { status, url });
+        let mut attempt = 0u32;
+        loop {
+            let res = async {
+                let resp = self
+                    .http
+                    .get(&url)
+                    .send()
+                    .await
+                    .map_err(|e| (LibfwError::Network(e.to_string()), None))?;
+                let status = resp.status().as_u16();
+                if status != 200 {
+                    let ra = response_retry_after_ms(&resp);
+                    return Err((LibfwError::Http { status, url: url.clone() }, ra));
+                }
+                let body = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| (LibfwError::Network(e.to_string()), None))?;
+                serde_json::from_slice(&body)
+                    .map_err(|e| (LibfwError::Protocol(format!("bad /capabilities JSON: {e}")), None))
+            }
+            .await;
+            match res {
+                Ok(caps) => return Ok(caps),
+                Err((e, retry_after)) => {
+                    if !e.is_retryable() || attempt >= self.config().max_retries {
+                        return Err(e);
+                    }
+                    let delay = self.retry_delay(attempt, retry_after);
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                }
+            }
         }
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| LibfwError::Network(e.to_string()))?;
-        serde_json::from_slice(&body)
-            .map_err(|e| LibfwError::Protocol(format!("bad /capabilities JSON: {e}")))
     }
 
     /// Build the standard request headers (auth + protocol handshake), with
@@ -468,6 +568,7 @@ impl NativeClient {
         }
         headers.insert(HEADER_PROTOCOL, HeaderValue::from_static(protocol_header_value()));
         if accept_zrip {
+            headers.insert(HEADER_ACCEPT_COMPRESS, HeaderValue::from_static("zrip"));
             headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("zrip"));
             if let Some(level) = level {
                 if let Ok(value) = HeaderValue::from_str(&level.to_string()) {
@@ -497,10 +598,19 @@ impl NativeClient {
         }
     }
 
-    /// Exponential backoff for a failed attempt (0-based).
-    pub(crate) fn backoff(&self, attempt: u32) -> std::time::Duration {
-        std::time::Duration::from_millis(self.cfg.client.backoff_ms(attempt) as u64)
+    /// Jittered retry delay for a failed attempt (0-based), honoring
+    /// `Retry-After` when present.
+    pub(crate) fn retry_delay(&self, attempt: u32, retry_after_ms: Option<u32>) -> Duration {
+        Duration::from_millis(self.cfg.client.retry_delay_ms(attempt, retry_after_ms) as u64)
     }
+}
+
+/// Extract an HTTP `Retry-After` header from a `reqwest::Response`.
+pub(crate) fn response_retry_after_ms(resp: &reqwest::Response) -> Option<u32> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_retry_after_ms)
 }
 
 /// Percent-encode a virtual path, preserving `/` separators.
@@ -611,29 +721,48 @@ pub struct RemoteStat {
     pub etag: String,
 }
 
-/// List the immediate children of a virtual directory.
+/// List the immediate children of a virtual directory, retrying transient
+/// failures with jittered backoff.
 pub(crate) async fn list_dir(
     client: &NativeClient,
     dir: &str,
 ) -> Result<Vec<RemoteFile>, LibfwError> {
     let url = client.dir_url(dir);
-    let resp = client
-        .http()
-        .get(&url)
-        .headers(client.headers(false, None))
-        .send()
-        .await
-        .map_err(|e| LibfwError::Network(e.to_string()))?;
-    let status = resp.status().as_u16();
-    if status != 200 {
-        return Err(LibfwError::Http { status, url });
+    let mut attempt = 0u32;
+    loop {
+        let res = async {
+            let resp = client
+                .http()
+                .get(&url)
+                .headers(client.headers(false, None))
+                .send()
+                .await
+                .map_err(|e| (LibfwError::Network(e.to_string()), None))?;
+            let status = resp.status().as_u16();
+            if status != 200 {
+                let ra = response_retry_after_ms(&resp);
+                return Err((LibfwError::Http { status, url: url.clone() }, ra));
+            }
+            let body = resp
+                .bytes()
+                .await
+                .map_err(|e| (LibfwError::Network(e.to_string()), None))?;
+            serde_json::from_slice(&body)
+                .map_err(|e| (LibfwError::Protocol(format!("bad listing JSON: {e}")), None))
+        }
+        .await;
+        match res {
+            Ok(entries) => return Ok(entries),
+            Err((e, retry_after)) => {
+                if !e.is_retryable() || attempt >= client.config().max_retries {
+                    return Err(e);
+                }
+                let delay = client.retry_delay(attempt, retry_after);
+                attempt += 1;
+                tokio::time::sleep(delay).await;
+            }
+        }
     }
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| LibfwError::Network(e.to_string()))?;
-    serde_json::from_slice(&body)
-        .map_err(|e| LibfwError::Protocol(format!("bad listing JSON: {e}")))
 }
 
 /// Collect every file under `dir` (iterative DFS so deep trees are safe).

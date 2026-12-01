@@ -23,7 +23,7 @@ wasm-pack build crates/libfw-client --target web --out-dir ../../sdk/pkg --relea
 | 方法 | 路由 | 鉴权 | 用途 |
 | --- | --- | --- | --- |
 | `GET` | `/` | 否 | 内嵌 Web UI（`index.html`，通过 `include_str!` 嵌入） |
-| `GET` | `/health` | 否 | 服务名、版本、协议、存储根目录 |
+| `GET` | `/health` | 否 | 服务名、版本、协议 |
 | `GET` | `/sdk/*` | 否 | 仓库中的 `sdk/` 目录（开发便利） |
 | `GET`/`HEAD` | `/file/{*path}` | 是 | 下载（`Range`、`ETag`、`If-Range`、zrip） |
 | `POST` | `/file/{*path}` | 是 | 上传（顺序或会话分块） |
@@ -39,10 +39,10 @@ wasm-pack build crates/libfw-client --target web --out-dir ../../sdk/pkg --relea
 | --- | --- | --- |
 | `<存储目录>`（argv） | `./data` | 存储根目录（不存在则创建） |
 | `<端口>`（argv） | `8080` | 监听 `127.0.0.1` 的端口 |
-| `LIBFW_PATH_KEY` | 未设置 | 64 个十六进制字符 → 启用 `EncryptedPathCodec`（AES-256-GCM 影子路径） |
+| `LIBFW_PATH_KEY` | 未设置 | 64 个十六进制字符 → 启用 `EncryptedPathCodec`（格式非法时启动失败） |
 | `LIBFW_CLEANUP_INTERVAL` | `3600` | 陈旧会话临时文件清理周期（`30s`、`15m`、`2h`、`1d`） |
 | `LIBFW_SESSION_TTL` | `24h` | 被放弃的 `.libfw-sess-*` 临时文件最大存活时间 |
-| `LIBFW_TEMP_DIR` | 未设置 | 上传中的临时文件放到该目录，不落在存储根目录里 |
+| `LIBFW_TEMP_DIR` | 未设置 | 存放上传中临时文件的目录（规范化后使用，与存储根目录分离） |
 
 ```bash
 # 加密影子路径
@@ -82,5 +82,8 @@ curl -H "Authorization: Bearer $TOKEN" "$BASE/dir/dir"
 - Windows 上服务端运行中无法重新编译（可执行文件被占用）。
 - 开发用验证器只接受字面量 `dev-token` 并授予全部读写权限。对外暴露前请替换，
   见 [docs/authorization.zh-CN.md](../../docs/authorization.zh-CN.md)。
-- CORS 宽松、并附加 `Cache-Control: no-store`，都是为开发方便；生产环境请收紧。
+- CORS 放行 `Authorization`、`Range`、`If-Range`、`If-None-Match` 与
+  `x-libfw-*`（含 `x-libfw-accept-compress`），并暴露 `ETag`、`Content-Range`、
+  `Content-Length`、`Accept-Ranges`、`x-libfw-compress` 与
+  `x-libfw-compress-level`。生产环境请收紧允许的源。
 - 会话临时文件在后台自动清理，因此客户端中途消失也不会永久泄漏临时文件。

@@ -195,7 +195,7 @@ println!("对外声明的上传上限：{} 字节", caps.limits.max_upload_size)
 
 `FsStorage::new(root)` 服务本地目录，是参考实现：
 
-- 路径会被规范化并拒绝穿越（`..`、绝对路径、NUL）。
+- 路径会被规范化并拒绝穿越（`..`、绝对路径、反斜杠、Windows 盘符前缀与 NUL）。
 - 每个路径分量都会异步检查符号链接，因此根目录内放置的软链无法把读写重定向到
   根目录之外。
 - 上传先写临时文件，提交时原子重命名。
@@ -210,8 +210,9 @@ println!("对外声明的上传上限：{} 字节", caps.limits.max_upload_size)
   文件名内嵌虚拟路径的稳定标签，不同目录下的同名文件不会共用临时文件。当
   `dir` 位于另一个文件系统时，提交会先复制到一个隐藏的同级文件再重命名，
   目标依然原子替换（代价是多一次拷贝）。
-- 通过内部锁注册表按目标串行化区间读取（`.blocks` 解析、`received_ranges`），
-  因此不同文件的并发分块互不阻塞，同一文件的写入者依次执行。
+- 同一上传会话的多个分块通过位置 I/O 并行写入。内部按目标加锁仅覆盖短暂的
+  元数据操作（会话文件创建、`.blocks` 边车更新、`received_ranges`、提交与
+  中止），不会在请求体写入期间持有锁。
 
 ### 自定义后端
 
@@ -366,9 +367,11 @@ location / {
 **超时。** 空闲/读超时应当大于客户端的 `timeoutMs`（默认 60 秒）加上一个分块
 大小所需的传输时间，否则代理会掐断健康的慢速链路。
 
-**CORS。** 只有浏览器 SDK 与 API 不同源时才需要。两个示例服务为开发方便开启了
-宽松 CORS；生产环境请收紧，并放行 `Authorization`、`Range`、`If-Range`、
-`If-None-Match`、`x-libfw-*` 这些头。
+**CORS。** 只有浏览器 SDK 与 API 不同源时才需要。生产环境请收紧允许的源，
+放行请求头 `Authorization`、`Range`、`If-Range`、`If-None-Match` 与
+`x-libfw-*`（含 `x-libfw-accept-compress`），并暴露响应头 `ETag`、
+`Content-Range`、`Content-Length`、`Accept-Ranges`、`x-libfw-compress` 与
+`x-libfw-compress-level`。
 
 **可观测性。** `libfw-server` 通过 `tracing` 输出上传会话清理与存储失败事件；
 可以再加 `tower-http` 的 `TraceLayer` 生成请求 span。不要记录
@@ -402,10 +405,12 @@ axum 示例读取以下环境变量：
 
 | 变量 | 默认值 | 含义 |
 | --- | --- | --- |
-| `LIBFW_PATH_KEY` | 未设置 | 64 个十六进制字符的密钥 → 启用 `EncryptedPathCodec` |
+| `LIBFW_PATH_KEY` | 未设置 | 64 个十六进制字符的密钥 → 启用 `EncryptedPathCodec`（格式非法时启动失败） |
 | `LIBFW_CLEANUP_INTERVAL` | `3600` | 清理周期（`30s`、`5m`、`2h`、`1d`） |
 | `LIBFW_SESSION_TTL` | `24h` | 被放弃会话临时文件的最大存活时间 |
-| `LIBFW_TEMP_DIR` | 未设置 | 把上传中的临时文件放到该目录（不再落在被服务的目录里） |
+| `LIBFW_TEMP_DIR` | 未设置 | 存放上传中临时文件的目录（规范化后使用，与被服务目录分离） |
 
-它还提供 `GET /health`（服务名、版本、协议、存储根目录）与 `GET /sdk/*`
-（直接从仓库的 `sdk/` 目录提供），Web UI 就是通过它加载 WASM 引擎的。
+它还提供 `GET /health`（服务名、版本、协议）与 `GET /sdk/*`（从仓库的 `sdk/`
+目录提供，供 Web UI 加载 WASM 引擎）。更多说明见
+[examples/axum-server/README.zh-CN.md](../examples/axum-server/README.zh-CN.md)
+与 [examples/actix-server/README.zh-CN.md](../examples/actix-server/README.zh-CN.md)。

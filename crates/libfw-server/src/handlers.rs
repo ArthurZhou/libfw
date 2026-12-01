@@ -1,22 +1,20 @@
 //! HTTP handlers: download (Range/ETag/compression), upload, listing.
 
 use std::io::{self, Read};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use futures::stream::{BoxStream, Stream, StreamExt};
+use futures::stream::{BoxStream, StreamExt};
 use libfw_core::auth::{Action, AuthError};
 use libfw_core::capabilities::Capabilities;
 use libfw_core::claims::TokenClaims;
 use libfw_core::compress::{
-    CompressionFormat, Compressor, Decompressor, MAX_OUTPUT_PER_CALL, MAX_PENDING_FRAME,
-    ZRIP_DEFAULT_LEVEL, compressor_with_level, decompressor_with_limit, negotiate_level,
+    CompressionFormat, Decompressor, MAX_PENDING_FRAME, ZRIP_DEFAULT_LEVEL, ZRIP_MAX_LEVEL,
+    ZRIP_MIN_LEVEL, compressor_with_level, decompressor, negotiate_level,
 };
 use libfw_core::metadata::{FileMeta, decode_file_meta_header};
 use libfw_core::storage::{UploadSink, WriteMode};
@@ -31,8 +29,9 @@ use crate::http::{
     if_range_matches, parse_range_header,
 };
 use crate::{
-    HEADER_COMPRESS, HEADER_COMPRESS_LEVEL, HEADER_FILE_META, HEADER_FINAL, HEADER_OFFSET,
-    HEADER_SESSION, HEADER_SESSION_STATUS, PathResolveError, ServerState, validate_rel_path,
+    HEADER_ACCEPT_COMPRESS, HEADER_COMPRESS, HEADER_COMPRESS_LEVEL, HEADER_FILE_META,
+    HEADER_FINAL, HEADER_OFFSET, HEADER_SESSION, HEADER_SESSION_STATUS, PathResolveError,
+    ServerState, validate_rel_path,
 };
 
 /// Errors surfaced by handlers, mapped to HTTP responses.
@@ -52,7 +51,7 @@ pub(crate) enum ApiError {
     #[error("range not satisfiable")]
     RangeUnsatisfiable(u64),
     #[error("not modified")]
-    NotModified,
+    NotModified { etag: String, vary: &'static str },
     #[error("authentication failed")]
     Auth(#[from] AuthRejection),
     #[error("storage error")]
@@ -76,10 +75,16 @@ impl IntoResponse for ApiError {
                 );
                 return r;
             }
-            // 304 must not carry a body.
-            ApiError::NotModified => {
+            // 304 must not carry a body, and RFC 9110 §15.4.5 requires ETag and Vary.
+            ApiError::NotModified { etag, vary } => {
                 let mut r = Response::new(Body::empty());
                 *r.status_mut() = StatusCode::NOT_MODIFIED;
+                if let Ok(v) = etag.parse() {
+                    r.headers_mut().insert(header::ETAG, v);
+                }
+                if let Ok(v) = vary.parse() {
+                    r.headers_mut().insert(header::VARY, v);
+                }
                 return r;
             }
             ApiError::Storage(StorageError::NotFound(_)) => {
@@ -203,6 +208,14 @@ fn authorize_request_error(err: AuthError, shadow: &str) -> ApiError {
     }
 }
 
+fn download_vary_header(state: &ServerState) -> &'static str {
+    if state.zrip_levels.is_some() {
+        "Accept-Encoding, x-libfw-accept-compress, x-libfw-compress-level"
+    } else {
+        "Accept-Encoding, x-libfw-accept-compress"
+    }
+}
+
 async fn plan_download(
     state: &ServerState,
     path: &str,
@@ -215,14 +228,18 @@ async fn plan_download(
         .file_meta(&path)
         .await?
         .ok_or_else(|| ApiError::NotFound("file not found".to_string()))?;
+    let vary = download_vary_header(state);
 
-    // If-None-Match → 304.
+    // If-None-Match → 304 (RFC 9110 §15.4.5: include ETag and Vary).
     if let Some(v) = req_headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
     {
         if etag_matches_if_none_match(v, &meta.etag) {
-            return Err(ApiError::NotModified);
+            return Err(ApiError::NotModified {
+                etag: meta.etag,
+                vary,
+            });
         }
     }
 
@@ -272,8 +289,12 @@ async fn plan_download(
             "application/octet-stream".to_string(),
         ),
         (header::ETAG.as_str(), meta.etag),
+        (header::VARY.as_str(), vary.to_string()),
         (HEADER_COMPRESS, format.as_str().to_string()),
     ];
+    if format == CompressionFormat::Zrip {
+        headers.push((header::CACHE_CONTROL.as_str(), "no-transform".to_string()));
+    }
     if echo_level {
         headers.push((HEADER_COMPRESS_LEVEL, level.to_string()));
     }
@@ -300,31 +321,44 @@ async fn plan_download(
     })
 }
 
-fn negotiate_download_format(state: &ServerState, req_headers: &HeaderMap) -> CompressionFormat {
-    // Only an explicit `zrip` token in Accept-Encoding asks for libfw's
-    // private wire format. A browser's standard `Accept-Encoding: … zstd`
-    // must NOT be treated as a zrip request — that would send a body the
-    // browser cannot decode (and would garble plain `fetch` consumers).
-    let wants_zrip = req_headers
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| {
-            v.split(',').any(|e| {
-                let mut parts = e.trim().split(';');
-                if !parts.next().unwrap_or("").trim().eq_ignore_ascii_case("zrip") {
-                    return false;
-                }
-                // Honour `;q=0` — RFC 9110 treats qvalue 0 as "not acceptable".
-                !parts.any(|p| {
-                    let p = p.trim();
-                    p.len() > 2
-                        && p[..2].eq_ignore_ascii_case("q=")
-                        && p[2..].trim().parse::<f64>().map(|q| q <= 0.0).unwrap_or(false)
-                })
-            })
+/// Whether a comma-separated encoding header value explicitly lists `zrip`
+/// with a positive quality factor (`q > 0`).
+fn header_accepts_zrip(value: &str) -> bool {
+    value.split(',').any(|e| {
+        let mut parts = e.trim().split(';');
+        if !parts.next().unwrap_or("").trim().eq_ignore_ascii_case("zrip") {
+            return false;
+        }
+        // Honour `;q=0` — RFC 9110 treats qvalue 0 as "not acceptable".
+        !parts.any(|p| {
+            let p = p.trim();
+            p.len() > 2
+                && p[..2].eq_ignore_ascii_case("q=")
+                && p[2..].trim().parse::<f64>().map(|q| q <= 0.0).unwrap_or(false)
         })
-        .unwrap_or(false);
-    if wants_zrip && state.compression == CompressionFormat::Zrip {
+    })
+}
+
+fn negotiate_download_format(state: &ServerState, req_headers: &HeaderMap) -> CompressionFormat {
+    if state.compression != CompressionFormat::Zrip {
+        return CompressionFormat::None;
+    }
+    // Prefer `x-libfw-accept-compress` (usable by browser Fetch clients where
+    // `Accept-Encoding` is forbidden), falling back to explicit `zrip` with
+    // `q > 0` in `Accept-Encoding`.
+    let wants_zrip = if let Some(v) = req_headers
+        .get(HEADER_ACCEPT_COMPRESS)
+        .and_then(|v| v.to_str().ok())
+    {
+        header_accepts_zrip(v)
+    } else {
+        req_headers
+            .get(header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(header_accepts_zrip)
+            .unwrap_or(false)
+    };
+    if wants_zrip {
         CompressionFormat::Zrip
     } else {
         CompressionFormat::None
@@ -332,13 +366,8 @@ fn negotiate_download_format(state: &ServerState, req_headers: &HeaderMap) -> Co
 }
 
 /// Resolve the zrip level for a download from the `x-libfw-compress-level`
-/// request header, clamping it into the server's advertised range.
-///
-/// Returns `(level, echo)`: `echo` is true when the server actively
-/// negotiated a level and the response must carry the actual level back on
-/// [`HEADER_COMPRESS_LEVEL`]. `zrip_levels` unset → the header is ignored,
-/// downloads use [`ZRIP_DEFAULT_LEVEL`] and nothing is echoed. Identity
-/// responses never echo (there is no compression to negotiate).
+/// request header, clamping it into the server's advertised range and
+/// `ZRIP_MIN_LEVEL..=ZRIP_MAX_LEVEL`.
 fn negotiate_download_level(
     state: &ServerState,
     format: CompressionFormat,
@@ -350,11 +379,14 @@ fn negotiate_download_level(
     if format != CompressionFormat::Zrip {
         return (ZRIP_DEFAULT_LEVEL, false);
     }
+    let min = levels.min.clamp(ZRIP_MIN_LEVEL, ZRIP_MAX_LEVEL);
+    let max = levels.max.clamp(ZRIP_MIN_LEVEL, ZRIP_MAX_LEVEL);
+    let default = levels.default.clamp(ZRIP_MIN_LEVEL, ZRIP_MAX_LEVEL);
     let requested = req_headers
         .get(HEADER_COMPRESS_LEVEL)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<i32>().ok());
-    let level = negotiate_level(requested, levels.min, levels.max, levels.default);
+    let level = negotiate_level(requested, min, max, default).clamp(ZRIP_MIN_LEVEL, ZRIP_MAX_LEVEL);
     (level, true)
 }
 
@@ -370,7 +402,7 @@ pub(crate) async fn download(
     let plan = plan_download(&state, &path, &req_headers, true).await?;
 
     let reader = plan.reader.expect("reader requested");
-    let stream = body_stream(reader, plan.format, plan.level);
+    let stream = body_stream(reader, plan.format, plan.level)?;
     let mut builder = Response::builder().status(plan.status);
     for (name, value) in plan.headers {
         builder = builder.header(name, value);
@@ -472,33 +504,63 @@ async fn write_at_batch(
     Ok(())
 }
 
-/// Feed one body chunk through the decompressor in budget-sized slices.
-///
-/// [`MAX_OUTPUT_PER_CALL`] caps how many bytes ONE `decompress()` call may
-/// append, which is a memory-spike guard against a multi-frame bomb — not a
-/// limit on a legitimate upload body. A body arrives in whatever slices the
-/// HTTP stack chose to surface, and the protocol lets a client put many
-/// independent frames in one request (the client's `chunkSize` may be tens of
-/// MiB, i.e. hundreds of 64 KiB input frames). Handing all of them to the
-/// decoder in one call blows the per-call budget and rejects a perfectly valid
-/// upload with `400 frame output exceeds safety limit`.
-///
-/// Slicing the input keeps every individual call well inside the budget while
-/// `out` is drained after each step, so the peak stays bounded no matter how
-/// large the request body was.
-fn decompress_into(
-    decomp: &mut Box<dyn Decompressor>,
-    chunk: &[u8],
-    out: &mut Vec<u8>,
+/// Target batch size for coalescing decoded upload frames before flushing to
+/// the storage sink (reduces syscalls and `.blocks` sidecar writes while
+/// keeping peak memory O(1)).
+const WRITE_COALESCE_BYTES: usize = 1024 * 1024;
+
+/// Offload one step of streaming decompression to `spawn_blocking`, decoding
+/// complete frames up to `WRITE_COALESCE_BYTES` per batch so peak memory stays
+/// O(1) even for highly compressible multi-frame chunks (> 16 MiB) and Tokio
+/// worker threads are never blocked on zstd.
+async fn decompress_step(
+    decomp_slot: &mut Option<Box<dyn Decompressor>>,
+    slice: Option<Bytes>,
+) -> Result<(Vec<u8>, bool), ApiError> {
+    let Some(mut decomp) = decomp_slot.take() else {
+        return Err(ApiError::Io(io::Error::other("decompressor unavailable")));
+    };
+    let (returned_decomp, decoded, has_more) = tokio::task::spawn_blocking(move || {
+        if let Some(s) = slice {
+            if let Err(e) = decomp.push(&s) {
+                return (decomp, Err(e), false);
+            }
+        }
+        let mut out = Vec::new();
+        let mut more = false;
+        loop {
+            match decomp.next_frame(&mut out) {
+                Ok(true) => {
+                    if out.len() >= WRITE_COALESCE_BYTES {
+                        more = true;
+                        break;
+                    }
+                }
+                Ok(false) => break,
+                Err(e) => return (decomp, Err(e), false),
+            }
+        }
+        (decomp, Ok(out), more)
+    })
+    .await
+    .map_err(|e| ApiError::Io(io::Error::other(e)))?;
+    *decomp_slot = Some(returned_decomp);
+    let out = decoded.map_err(|e| ApiError::BadRequest(format!("compressed stream invalid: {e}")))?;
+    Ok((out, has_more))
+}
+
+/// Finalize the streaming decompressor on `spawn_blocking`, verifying no
+/// truncated trailing compressed bytes remain.
+async fn finish_decompressor(
+    decomp_slot: &mut Option<Box<dyn Decompressor>>,
 ) -> Result<(), ApiError> {
-    // One frame is at most `MAX_PENDING_FRAME` compressed bytes, so a slice of
-    // that size can only ever complete a handful of frames per call.
-    for slice in chunk.chunks(MAX_PENDING_FRAME) {
-        decomp
-            .decompress(slice, out)
-            .map_err(|e| ApiError::BadRequest(format!("compressed stream invalid: {e}")))?;
-    }
-    Ok(())
+    let Some(mut decomp) = decomp_slot.take() else {
+        return Ok(());
+    };
+    let res = tokio::task::spawn_blocking(move || decomp.finish_frames())
+        .await
+        .map_err(|e| ApiError::Io(io::Error::other(e)))?;
+    res.map_err(|e| ApiError::BadRequest(format!("compressed stream truncated: {e}")))
 }
 
 /// Derive a short, stable owner tag from a token subject.
@@ -583,13 +645,7 @@ async fn upload_session(
         return Ok((StatusCode::OK, Json(SessionStatus { ranges })).into_response());
     }
 
-    // Per-frame safety is enforced by the decompressor itself (each frame is
-    // capped at MAX_FRAME_OUTPUT); the per-CALL budget here is deliberately
-    // generous so a body chunk carrying many small frames (e.g. a client that
-    // slices each upload chunk into ~64 KiB frames to decouple frame size
-    // from its configured `chunkSize`) is never rejected.
-    let mut decomp = decompressor_with_limit(format, MAX_OUTPUT_PER_CALL);
-    let mut out: Vec<u8> = Vec::new();
+    let mut decomp = (format != CompressionFormat::None).then(|| decompressor(format));
     let mut written = 0u64;
     let mut stream = body.into_data_stream();
     // Set when the *request body* itself fails. That is a transport event —
@@ -598,18 +654,10 @@ async fn upload_session(
     // error handling below).
     let mut disconnected = false;
 
-    // The client slices each upload chunk into ~64 KiB zstd frames (so no frame
-    // can exceed the server's per-frame cap), so the decompressor hands us data
-    // one small frame at a time. Writing every frame on its own costs a
-    // positional write *plus* a `.blocks` read-merge-write each time — 1536
-    // sidecar passes for a 96 MiB file, which measured as half the achievable
-    // throughput (93 → 48 MiB/s). Coalesce into ~1 MiB writes: identical bytes
-    // and identical range bookkeeping, 16× fewer syscalls and sidecar passes.
-    //
-    // A disconnect drops whatever is still buffered, which is exactly right:
-    // those bytes were never written, so the recorded ranges never claim them
-    // and the client re-sends them.
-    const WRITE_COALESCE_BYTES: usize = 1024 * 1024;
+    // Coalesce small writes into ~1 MiB batches to amortize positional writes
+    // and `.blocks` sidecar updates. A disconnect drops whatever is still
+    // buffered: those bytes were never written or recorded, so the client
+    // safely re-sends them on resume.
     let mut pending: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
 
     let write_result: Result<(), ApiError> = async {
@@ -621,10 +669,36 @@ async fn upload_session(
                     return Err(ApiError::Io(std::io::Error::other(e)));
                 }
             };
-            decompress_into(&mut decomp, &chunk, &mut out)?;
-            let data = std::mem::take(&mut out);
-            if !data.is_empty() {
-                pending.extend_from_slice(&data);
+            if decomp.is_some() {
+                let mut offset = 0usize;
+                while offset < chunk.len() {
+                    let end = (offset + MAX_PENDING_FRAME).min(chunk.len());
+                    let mut next_slice = Some(chunk.slice(offset..end));
+                    offset = end;
+                    loop {
+                        let (data, has_more) = decompress_step(&mut decomp, next_slice.take()).await?;
+                        if !data.is_empty() {
+                            pending.extend_from_slice(&data);
+                            if pending.len() >= WRITE_COALESCE_BYTES {
+                                write_at_batch(
+                                    &mut sink,
+                                    state,
+                                    base_offset,
+                                    meta.size,
+                                    &mut written,
+                                    &pending,
+                                )
+                                .await?;
+                                pending.clear();
+                            }
+                        }
+                        if !has_more {
+                            break;
+                        }
+                    }
+                }
+            } else if !chunk.is_empty() {
+                pending.extend_from_slice(&chunk);
                 if pending.len() >= WRITE_COALESCE_BYTES {
                     write_at_batch(&mut sink, state, base_offset, meta.size, &mut written, &pending)
                         .await?;
@@ -632,12 +706,7 @@ async fn upload_session(
                 }
             }
         }
-        decomp
-            .finish(&mut out)
-            .map_err(|e| ApiError::BadRequest(format!("compressed stream truncated: {e}")))?;
-        if !out.is_empty() {
-            pending.extend_from_slice(&out);
-        }
+        finish_decompressor(&mut decomp).await?;
         if !pending.is_empty() {
             write_at_batch(&mut sink, state, base_offset, meta.size, &mut written, &pending).await?;
             pending.clear();
@@ -750,6 +819,12 @@ pub(crate) async fn upload(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
+        if session.len() > crate::storage::MAX_SESSION_ID_LEN {
+            return Err(ApiError::BadRequest(format!(
+                "`{HEADER_SESSION}` exceeds maximum length of {} bytes",
+                crate::storage::MAX_SESSION_ID_LEN
+            )));
+        }
         return upload_session(
             &state,
             &path,
@@ -784,12 +859,7 @@ pub(crate) async fn upload(
     };
 
     let mut sink = state.storage.write_stream(&path, mode).await?;
-    // Per-frame safety is enforced by the decompressor itself (each frame is
-    // capped at MAX_FRAME_OUTPUT); the per-CALL budget here is deliberately
-    // generous so a body chunk carrying many small frames (e.g. a client that
-    // slices each upload chunk into ~64 KiB frames) is never rejected.
-    let mut decomp = decompressor_with_limit(format, MAX_OUTPUT_PER_CALL);
-    let mut out: Vec<u8> = Vec::new();
+    let mut decomp = (format != CompressionFormat::None).then(|| decompressor(format));
     let mut appended = 0u64;
     let mut stream = body.into_data_stream();
 
@@ -798,35 +868,43 @@ pub(crate) async fn upload(
     let write_result: Result<(), ApiError> = async {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| ApiError::Io(std::io::Error::other(e)))?;
-            decompress_into(&mut decomp, &chunk, &mut out)?;
-            let data = std::mem::take(&mut out);
-            if !data.is_empty() {
+            if decomp.is_some() {
+                let mut offset = 0usize;
+                while offset < chunk.len() {
+                    let end = (offset + MAX_PENDING_FRAME).min(chunk.len());
+                    let mut next_slice = Some(chunk.slice(offset..end));
+                    offset = end;
+                    loop {
+                        let (data, has_more) = decompress_step(&mut decomp, next_slice.take()).await?;
+                        if !data.is_empty() {
+                            write_batch(
+                                &mut sink,
+                                &state,
+                                resume_offset,
+                                meta.size,
+                                &mut appended,
+                                &data,
+                            )
+                            .await?;
+                        }
+                        if !has_more {
+                            break;
+                        }
+                    }
+                }
+            } else if !chunk.is_empty() {
                 write_batch(
                     &mut sink,
                     &state,
                     resume_offset,
                     meta.size,
                     &mut appended,
-                    &data,
+                    &chunk,
                 )
                 .await?;
             }
         }
-        // Flush any final decompressed frames.
-        decomp
-            .finish(&mut out)
-            .map_err(|e| ApiError::BadRequest(format!("compressed stream truncated: {e}")))?;
-        if !out.is_empty() {
-            write_batch(
-                &mut sink,
-                &state,
-                resume_offset,
-                meta.size,
-                &mut appended,
-                &out,
-            )
-            .await?;
-        }
+        finish_decompressor(&mut decomp).await?;
         Ok(())
     }
     .await;
@@ -899,22 +977,70 @@ async fn list_dir_impl(
 // Body stream helpers
 // ---------------------------------------------------------------------------
 
-/// Turn a blocking reader into an async byte stream (reads run on
-/// `spawn_blocking` so the runtime thread stays free).
-fn reader_stream(reader: Box<dyn Read + Send>) -> BoxStream<'static, Result<Bytes, io::Error>> {
+/// Turn a blocking reader into an async byte stream, running both file reads
+/// and optional zstd compression inside `spawn_blocking` so Tokio worker
+/// threads are never blocked on disk I/O or CPU-bound compression.
+fn body_stream(
+    reader: Box<dyn Read + Send>,
+    format: CompressionFormat,
+    level: i32,
+) -> Result<BoxStream<'static, Result<Bytes, io::Error>>, ApiError> {
+    let compressor = match format {
+        CompressionFormat::None => None,
+        CompressionFormat::Zrip => Some(
+            compressor_with_level(CompressionFormat::Zrip, level)
+                .map_err(|e| ApiError::Io(io::Error::other(e)))?,
+        ),
+    };
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(4);
     tokio::task::spawn_blocking(move || {
         let mut reader = reader;
+        let mut compressor = compressor;
         loop {
-            // Allocate per chunk and hand ownership to `Bytes::from` — no
-            // extra copy per read (the reused-buffer variant would need a
-            // `copy_from_slice` per chunk instead).
             let mut buf = vec![0u8; STREAM_BUF_SIZE];
             match reader.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => {
+                    if let Some(comp) = compressor.as_mut() {
+                        let mut tail = Vec::new();
+                        match comp.finish(&mut tail) {
+                            Ok(()) => {
+                                if !tail.is_empty() {
+                                    let _ = tx.blocking_send(Ok(Bytes::from(tail)));
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.blocking_send(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    e,
+                                )));
+                            }
+                        }
+                    }
+                    break;
+                }
                 Ok(n) => {
                     buf.truncate(n);
-                    if tx.blocking_send(Ok(Bytes::from(buf))).is_err() {
+                    let chunk = if let Some(comp) = compressor.as_mut() {
+                        let mut out = Vec::new();
+                        match comp.compress(&buf, &mut out) {
+                            Ok(()) => {
+                                if out.is_empty() {
+                                    continue;
+                                }
+                                Bytes::from(out)
+                            }
+                            Err(e) => {
+                                let _ = tx.blocking_send(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    e,
+                                )));
+                                break;
+                            }
+                        }
+                    } else {
+                        Bytes::from(buf)
+                    };
+                    if tx.blocking_send(Ok(chunk)).is_err() {
                         break; // consumer dropped
                     }
                 }
@@ -925,91 +1051,5 @@ fn reader_stream(reader: Box<dyn Read + Send>) -> BoxStream<'static, Result<Byte
             }
         }
     });
-    ReceiverStream::new(rx).boxed()
-}
-
-/// Wrap a byte stream through the streaming compressor.
-struct CompressedStream<S> {
-    inner: S,
-    compressor: Box<dyn Compressor>,
-    finished: bool,
-}
-
-impl<S> Stream for CompressedStream<S>
-where
-    S: Stream<Item = Result<Bytes, io::Error>> + Unpin,
-{
-    type Item = Result<Bytes, io::Error>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        loop {
-            match Pin::new(&mut this.inner).poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
-                    if !this.finished {
-                        this.finished = true;
-                        let mut tail = Vec::new();
-                        match this.compressor.finish(&mut tail) {
-                            Ok(()) => {
-                                if tail.is_empty() {
-                                    return Poll::Ready(None);
-                                }
-                                return Poll::Ready(Some(Ok(Bytes::from(tail))));
-                            }
-                            Err(e) => {
-                                return Poll::Ready(Some(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    e,
-                                ))));
-                            }
-                        }
-                    }
-                    return Poll::Ready(None);
-                }
-                Poll::Ready(Some(Ok(chunk))) => {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    let mut out = Vec::new();
-                    match this.compressor.compress(&chunk, &mut out) {
-                        Ok(()) => {
-                            if out.is_empty() {
-                                continue;
-                            }
-                            return Poll::Ready(Some(Ok(Bytes::from(out))));
-                        }
-                        Err(e) => {
-                            return Poll::Ready(Some(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                e,
-                            ))));
-                        }
-                    }
-                }
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
-            }
-        }
-    }
-}
-
-fn body_stream(
-    reader: Box<dyn Read + Send>,
-    format: CompressionFormat,
-    level: i32,
-) -> BoxStream<'static, Result<Bytes, io::Error>> {
-    let raw = reader_stream(reader);
-    match format {
-        CompressionFormat::None => raw,
-        CompressionFormat::Zrip => {
-            let compressor = compressor_with_level(CompressionFormat::Zrip, level)
-                .expect("zrip compressor available");
-            CompressedStream {
-                inner: raw,
-                compressor,
-                finished: false,
-            }
-            .boxed()
-        }
-    }
+    Ok(ReceiverStream::new(rx).boxed())
 }

@@ -28,24 +28,47 @@ const CRC_TABLE = (() => {
 })();
 
 /**
+ * Update a running CRC-32 state with a chunk of bytes.
+ * Start with `crc = 0xffffffff` and finalize with {@link crc32Final}.
+ * @param {number} crc running CRC-32 state
+ * @param {Uint8Array} bytes chunk bytes
+ * @returns {number} updated CRC-32 state
+ */
+export function crc32Update(crc, bytes) {
+  let c = crc >>> 0;
+  for (let i = 0; i < bytes.length; i += 1) {
+    c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  }
+  return c >>> 0;
+}
+
+/**
+ * Finalize a running CRC-32 state into an unsigned 32-bit checksum.
+ * @param {number} crc running CRC-32 state
+ * @returns {number} unsigned 32-bit CRC
+ */
+export function crc32Final(crc) {
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/**
  * Compute the CRC-32 checksum of a byte array.
  * @param {Uint8Array} bytes
  * @returns {number} unsigned 32-bit CRC
  */
 function crc32(bytes) {
-  let crc = 0xffffffff;
-  for (let i = 0; i < bytes.length; i += 1) {
-    crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
+  return crc32Final(crc32Update(0xffffffff, bytes));
 }
 
 /**
  * Pack a list of files into a ZIP `Blob` (STORE method).
  *
- * @param {Array<{name: string, data: Uint8Array}>} entries
- *        `name` is the virtual path inside the archive (`/` separators);
- *        `data` is the file content (may be empty).
+ * Each entry may supply either a contiguous `data: Uint8Array` or a list of
+ * `chunks: Uint8Array[]` (optionally with precomputed `size` and `crc`) so
+ * callers avoid concatenating large files in memory.
+ *
+ * @param {Array<{name: string, data?: Uint8Array, chunks?: Uint8Array[], size?: number, crc?: number}>} entries
+ *        `name` is the virtual path inside the archive (`/` separators).
  * @returns {Blob} `application/zip` blob
  */
 export function createZip(entries) {
@@ -54,10 +77,7 @@ export function createZip(entries) {
   const central = [];
   let offset = 0;
 
-  // This writer uses classic 32-bit ZIP fields (no ZIP64): entry sizes, the
-  // local-header offset, the central-directory size/offset and the entry
-  // count are all stored as u32/u16. Exceeding any of them would silently
-  // corrupt the archive, so fail loudly instead.
+  // Classic 32-bit ZIP fields (no ZIP64): fail loudly if any limit is exceeded.
   const MAX_U32 = 0xffffffff;
   const MAX_U16 = 0xffff;
   if (entries.length > MAX_U16) {
@@ -69,30 +89,55 @@ export function createZip(entries) {
     if (nameBytes.length > MAX_U16) {
       throw new Error(`zip entry name too long: ${entry.name.slice(0, 64)}…`);
     }
-    const data = entry.data;
-    const crc = crc32(data);
+
+    let chunks;
+    let size;
+    let crc;
+    if (Array.isArray(entry.chunks)) {
+      chunks = entry.chunks;
+      size = entry.size !== undefined ? entry.size : chunks.reduce((n, c) => n + c.length, 0);
+      if (entry.crc !== undefined) {
+        crc = entry.crc >>> 0;
+      } else {
+        let running = 0xffffffff;
+        for (const chunk of chunks) {
+          running = crc32Update(running, chunk);
+        }
+        crc = crc32Final(running);
+      }
+    } else {
+      const data = entry.data || new Uint8Array(0);
+      chunks = data.length > 0 ? [data] : [];
+      size = data.length;
+      crc = entry.crc !== undefined ? entry.crc >>> 0 : crc32(data);
+    }
+
+    if (size > MAX_U32) {
+      throw new Error('zip entry exceeds the 4 GiB limit of this writer');
+    }
 
     // Local file header (30 bytes + name).
     const local = new Uint8Array(30 + nameBytes.length);
     const dv = new DataView(local.buffer);
     dv.setUint32(0, 0x04034b50, true); // "PK\x03\x04"
     dv.setUint16(4, 20, true); // version needed to extract
-    // Bit 11 (0x0800) = EFS: the name/comment are UTF-8. Entry names are
-    // always encoded with TextEncoder above, so the flag is unconditional.
-    dv.setUint16(6, 0x0800, true); // general purpose flags
+    dv.setUint16(6, 0x0800, true); // general purpose flags (bit 11 = EFS, UTF-8)
     dv.setUint16(8, 0, true); // compression method: STORE
     dv.setUint16(10, 0, true); // last mod time
     dv.setUint16(12, 0x0021, true); // last mod date (1980-01-01)
     dv.setUint32(14, crc, true);
-    dv.setUint32(18, data.length, true); // compressed size
-    dv.setUint32(22, data.length, true); // uncompressed size
+    dv.setUint32(18, size, true); // compressed size
+    dv.setUint32(22, size, true); // uncompressed size
     dv.setUint16(26, nameBytes.length, true);
     dv.setUint16(28, 0, true); // extra field length
     local.set(nameBytes, 30);
 
-    body.push(local, data);
-    central.push({ nameBytes, crc, size: data.length, offset });
-    offset += local.length + data.length;
+    body.push(local);
+    for (const chunk of chunks) {
+      body.push(chunk);
+    }
+    central.push({ nameBytes, crc, size, offset });
+    offset += local.length + size;
     if (offset > MAX_U32) {
       throw new Error('zip archive exceeds the 4 GiB limit of this writer');
     }

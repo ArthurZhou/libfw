@@ -71,22 +71,16 @@ without it the library defaults apply (8 and 4).
   bytes are fetched. Re-running a finished download is a no-op.
 * **Resumable uploads** — the tus-style session protocol: probe which ranges
   the server already holds, then send only the gaps.
-* **Parallel transfer** — `--window` concurrent range GETs per file and
-  `--concurrency` files in flight, so one file's throughput is bounded by the
-  link rather than a single connection's `chunkSize / RTT`. Anything over
-  512 KiB is chunked even at window 1, and the tuned window/chunk size is
-  re-read before each batch, so a mid-file ramp applies to the file in
-  flight.
+* **Parallel transfer** — `--window` concurrent range GETs or chunk POSTs per
+  file and `--concurrency` files in flight, with a shared request budget of
+  `concurrency × max(upload_window, download_window)`.
 * **Compression** — zrip (zstd) frames both ways. `--compress-level auto`
   benchmarks a real sample of the first uploaded file within the advertised
   range and picks the best bytes-saved-per-CPU level.
-* **Adaptive tuning** — `--auto-tune` reads the server's limits, probes with
-  the minimum configuration, then TCP-style ramps the per-file window and
-  cross-file concurrency. The chunk size follows measured throughput, it is
-  not a ramp dimension. A settle is reused by later transfers in the same
-  client; the native client persists nothing, so a new process re-measures
-  the link (the browser engine caches in `localStorage`; see the SDK's
-  `tuneTtlMs`).
+* **Adaptive tuning** — `--auto-tune` negotiates against `/capabilities` and
+  adjusts per-file windows, cross-file concurrency, and chunk size from real
+  transfer measurements (in memory only). See
+  [docs/tuning.md](../../docs/tuning.md) for the full algorithm.
 
 ## Embedding it
 

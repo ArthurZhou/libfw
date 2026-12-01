@@ -109,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `max_retries` | 3 | 每块/每文件重试次数 |
 | `base_retry_delay_ms` | 500 | 初始指数退避 |
 | `max_retry_delay_ms` | 30 000 | 退避上限 |
-| `timeout_ms` | 60 000 | 单请求停滞超时（不是整传输期限） |
+| `timeout_ms` | 60 000 | 单请求连接/读/分块超时（`0` 表示禁用） |
 | `auto_tune` | `false` | 开启自适应爬坡 |
 | `tune_ttl_ms` | 1 小时 | 原生端无效（只存内存，见下） |
 
@@ -205,25 +205,16 @@ let bytes = tokio::time::timeout(
 
 ## 自适应调优
 
-开启 `auto_tune: true` 后，客户端先读取 `/capabilities`，从声明的最小值开始爬坡：
+开启 `auto_tune: true` 后，客户端读取 `/capabilities` 并基于真实传输数据动态
+调整单文件窗口、跨文件并发与 `chunk_size`。完整算法、并发预算与压缩策略见
+[docs/tuning.zh-CN.md](./tuning.zh-CN.md)。
 
-1. 单文件窗口；
-2. 跨文件并发，
+原生端状态生命周期：
 
-使用 1 秒 EWMA 的 RTT/吞吐窗口。分块大小**不参与**爬坡：它跟随实测吞吐
-（约 400 ms 的数据量，向下取整到 64 KiB，并夹在声明区间与客户端硬上限内）；
-且新一次爬坡以配置的 `chunk_size` 为起点，而不是声明最小值 —— 一个 chunk 就是
-一次请求的开销单位，从 256 KiB 起步意味着本可几个大请求搬完的字节要走上千次
-往返。zrip 级别来自 `compress_level` 策略，永远不是爬坡维度。出错时参数减半
-（`degraded`），并需连续两个稳定窗口后才收敛。
-
-状态生命周期：
-
-- **只在内存**，随客户端实例存活。同一客户端的后续传输会复用收敛结果（一个
-  多文件目录不会每传一个文件重新爬坡），传输失败时丢弃。
-- **不持久化。** 新进程会重新测量链路，`tune_ttl_ms` 在这里无效；在
-  `localStorage` 中缓存的是浏览器引擎。
-- 服务端没有 `/capabilities` 时会关闭调优并退回静态配置。
+- **仅存内存**，在同一 `NativeClient` 实例的多次传输间共享，传输失败时重置。
+- **不持久化。** 新进程会重新测量链路；原生端忽略 `tune_ttl_ms`（仅浏览器 SDK
+  缓存至 `localStorage`）。
+- 服务端不提供 `/capabilities` 时，调优关闭并退回静态配置。
 
 读取实时状态：
 
@@ -235,9 +226,6 @@ if let Some(status) = client.tune_status() {
 }
 # }
 ```
-
-很短的传输可能在 1 秒窗口结束前就完成了，此时会停在 `ramping` 且参数为声明的
-最小值 —— 这是预期行为。
 
 ## 错误
 
@@ -273,10 +261,10 @@ let _ = tokio::try_join!(a, b)?;
 # }
 ```
 
-一个客户端 = 一个 `reqwest` 连接池 + 一个调优引擎。连接池按 `concurrency`
-定容，因此同一个旋钮约束了总网络并行度。`download_folder` / `upload_files`
-内部已经按该预算并行；请用 `Arc<NativeClient>` 而不是每文件一个客户端，以共享
-连接池与调优状态。
+一个客户端 = 一个 `reqwest` 连接池 + 一个调优引擎。总的在途 HTTP 请求预算为
+`concurrency × max(upload_window, download_window)`。`download_folder` 与
+`upload_files` 内部已经按该预算并行；请通过 `Arc<NativeClient>` 在任务间共享
+实例，而不是每个文件新建一个客户端。
 
 ## 示例 CLI
 

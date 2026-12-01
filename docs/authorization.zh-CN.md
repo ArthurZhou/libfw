@@ -1,4 +1,4 @@
-# 鉴权：二次开发验证单元
+# 鉴权与自定义验证器
 
 libfw 不签发 token，它只负责两件事：
 
@@ -63,8 +63,10 @@ Authorization 头
 
 | `AuthError` | 状态码 |
 | --- | --- |
-| `MissingToken`、`Invalid(_)`、`Expired` | `401 Unauthorized` |
+| `MissingToken`、`Invalid(_)`、`Expired` | `401 Unauthorized`（附带 `WWW-Authenticate: Bearer`） |
 | `Forbidden { path, action }` | `403 Forbidden` |
+
+`BearerClaims` 提取器对 `Bearer` 方案名做大小写不敏感匹配，并拒绝空 token（返回 `401`）。
 
 ---
 
@@ -110,7 +112,7 @@ pub struct StaticTokenVerifier {
 }
 
 impl StaticTokenVerifier {
-    /// 形如 `TOKENS="alice:tok-a:rw:/,bob:tok-b:r:/public"` 的加载方式。
+    /// 形如 `LIBFW_TOKENS="alice:tok-a:rw:/,bob:tok-b:r:/public"` 的加载方式。
     pub fn from_env() -> Self {
         let mut tokens = HashMap::new();
         for entry in std::env::var("LIBFW_TOKENS").unwrap_or_default().split(',') {
@@ -186,7 +188,6 @@ payload  = { "sub": "...", "exp": 1710000000, "r": true, "w": false,
 [dependencies]
 hmac = "0.12"
 sha2 = "0.10"
-subtle = "2"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

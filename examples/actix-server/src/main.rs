@@ -1,11 +1,11 @@
 //! libfw integration example — actix-web file server (minimal).
 //!
 //! Shows how to call libfw's framework-agnostic contracts from actix-web:
-//! `ServerState` (storage + auth), `FsStorage`, the `TokenVerifier` /
-//! `Validator` traits and the HTTP transfer routes. No frontend, no extra
-//! routes — just the API surface, so it stays a focused "how to integrate"
-//! reference. The axum example (`examples/axum-server`) is the full-featured
-//! server with an embedded web UI.
+//! `ServerState` (storage + auth + path codec), `FsStorage`, the
+//! `TokenVerifier` / `Validator` traits and the HTTP transfer routes. No
+//! frontend, no extra routes — just the API surface, so it stays a focused
+//! "how to integrate" reference. The axum example (`examples/axum-server`) is
+//! the full-featured server with an embedded web UI.
 //!
 //! Run: `cargo run -p libfw-actix-server -- <storage-dir> [port]`
 //! The dev verifier accepts the literal token "dev-token".
@@ -16,27 +16,40 @@
 //!   POST /file/{path}   streaming upload (sequential or session-chunked)
 //!   GET  /dir           root listing (JSON)
 //!   GET  /dir/{path}    directory listing (JSON)
+//!   GET  /capabilities  capability advertisement (JSON, public)
 
 use std::io::Read;
 use std::sync::Arc;
 
+use actix_web::http::StatusCode;
 use actix_web::http::header::{self, HeaderMap};
 use actix_web::web::{self, Bytes};
 use actix_web::{App, HttpRequest, HttpResponse, HttpServer};
-use futures::stream::{BoxStream, Stream, StreamExt};
-use libfw_core::auth::{AuthError, PathValidator, TokenVerifier};
+use futures::stream::{BoxStream, StreamExt};
+use libfw_core::auth::{Action, AuthError, PathValidator, TokenVerifier};
 use libfw_core::claims::{Permission, TokenClaims};
-use libfw_core::compress::{decompressor, CompressionFormat};
-use libfw_core::metadata::{decode_file_meta_header, FileMeta};
+use libfw_core::compress::{
+    CompressionFormat, Decompressor, MAX_PENDING_FRAME, ZRIP_DEFAULT_LEVEL, compressor_with_level,
+    decompressor,
+};
+use libfw_core::metadata::{FileMeta, decode_file_meta_header};
 use libfw_core::storage::WriteMode;
-use libfw_core::{RangeSpec, StorageError, STREAM_BUF_SIZE};
+use libfw_core::{
+    HEADER_PROTOCOL, RangeSpec, STREAM_BUF_SIZE, StorageError, protocol_compatible,
+    protocol_header_value,
+};
 use libfw_server::{
-    content_range_none_value, content_range_value, etag_matches_if_none_match, if_range_matches,
-    parse_range_header, FsStorage, ParsedRange, ServerState, HEADER_COMPRESS, HEADER_FILE_META,
-    HEADER_FINAL, HEADER_OFFSET, HEADER_SESSION,
+    FsStorage, HEADER_ACCEPT_COMPRESS, HEADER_COMPRESS, HEADER_FILE_META, HEADER_FINAL,
+    HEADER_OFFSET, HEADER_SESSION, HEADER_SESSION_STATUS, ParsedRange, PathResolveError,
+    ServerState, content_range_none_value, content_range_value, etag_matches_if_none_match,
+    if_range_matches, parse_range_header, validate_rel_path,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+
+const MAX_SESSION_ID_LEN: usize = 128;
+const WRITE_COALESCE_BYTES: usize = 1024 * 1024;
+const DOWNLOAD_VARY: &str = "Accept-Encoding, x-libfw-accept-compress";
 
 /// A permissive token verifier for local development / demos.
 #[derive(Clone, Debug)]
@@ -58,89 +71,188 @@ impl TokenVerifier for DevTokenVerifier {
 }
 
 // ---------------------------------------------------------------------------
-// Auth
+// Protocol, Auth & Path resolution
 // ---------------------------------------------------------------------------
 
-/// Extract + verify the bearer token, then authorize `action` on `path`.
-fn authorize(
-    req: &HttpRequest,
-    state: &ServerState,
-    path: &str,
-    action: libfw_core::auth::Action,
-) -> Result<TokenClaims, HttpResponse> {
-    let token = req
+fn check_protocol(req: &HttpRequest) -> Result<(), HttpResponse> {
+    if let Some(value) = req
+        .headers()
+        .get(HEADER_PROTOCOL)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !protocol_compatible(value) {
+            return Err(HttpResponse::build(StatusCode::UPGRADE_REQUIRED).body(format!(
+                "unsupported protocol `{value}`; expected `{}`",
+                protocol_header_value()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn unauthorized(msg: impl Into<String>) -> HttpResponse {
+    HttpResponse::Unauthorized()
+        .insert_header((header::WWW_AUTHENTICATE, "Bearer"))
+        .json(serde_json::json!({"error": msg.into()}))
+}
+
+/// Extract and verify the bearer token (case-insensitive `Bearer` scheme,
+/// non-empty token).
+fn extract_claims(req: &HttpRequest, state: &ServerState) -> Result<TokenClaims, HttpResponse> {
+    let header_value = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or_else(|| {
-            HttpResponse::Unauthorized().json(serde_json::json!({"error": "missing bearer token"}))
-        })?;
-    let claims = state
-        .verifier
-        .verify(token.trim())
-        .map_err(|e| {
-            HttpResponse::Unauthorized().json(serde_json::json!({"error": e.to_string()}))
-        })?;
+        .ok_or_else(|| unauthorized("missing bearer token"))?;
+    let mut parts = header_value
+        .trim()
+        .splitn(2, |c: char| c.is_ascii_whitespace());
+    let scheme = parts.next().unwrap_or("");
+    let token = parts.next().unwrap_or("").trim();
+    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
+        return Err(unauthorized("malformed authorization header"));
+    }
     state
-        .validator
-        .validate(&claims, path, action)
-        .map_err(|e| match e {
-            AuthError::Forbidden { path, action } => HttpResponse::Forbidden().json(
-                serde_json::json!({"error": format!("permission denied: {action} on `{path}`")}),
-            ),
-            other => {
-                HttpResponse::Unauthorized().json(serde_json::json!({"error": other.to_string()}))
-            }
-        })?;
-    Ok(claims)
+        .verifier
+        .verify(token)
+        .map_err(|e| unauthorized(e.to_string()))
 }
 
-/// Path validation shared by all handlers (rejects absolute paths, `..`,
-/// NUL bytes and empty segments).
-fn validate_path(raw: &str) -> Result<String, HttpResponse> {
-    if raw.contains('\0') {
-        return Err(HttpResponse::BadRequest().json(serde_json::json!({"error": "path contains NUL"})));
-    }
-    if raw.starts_with('/') {
-        return Err(HttpResponse::BadRequest().json(serde_json::json!({"error": "path must be relative"})));
-    }
-    let mut out = String::with_capacity(raw.len());
-    for seg in raw.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                return Err(
-                    HttpResponse::BadRequest().json(serde_json::json!({"error": "path escapes root"}))
-                )
+/// Validate, decode via `ServerState::path_codec`, and authorize `shadow`.
+fn resolve_and_authorize(
+    req: &HttpRequest,
+    state: &ServerState,
+    shadow: &str,
+    action: Action,
+) -> Result<(TokenClaims, String), HttpResponse> {
+    check_protocol(req)?;
+    let claims = extract_claims(req, state)?;
+    let _ = validate_rel_path(shadow)
+        .map_err(|msg| HttpResponse::BadRequest().json(serde_json::json!({"error": msg})))?;
+    let real = state
+        .resolve_client_path(&claims, shadow, action)
+        .map_err(|err| match err {
+            PathResolveError::Invalid(msg) => {
+                HttpResponse::BadRequest().json(serde_json::json!({"error": msg}))
             }
-            s => {
-                if !out.is_empty() {
-                    out.push('/');
-                }
-                out.push_str(s);
+            PathResolveError::Codec(e) => {
+                HttpResponse::BadRequest().json(serde_json::json!({"error": e.to_string()}))
             }
-        }
-    }
-    Ok(out)
+            PathResolveError::Auth(AuthError::Forbidden { action, .. }) => {
+                HttpResponse::Forbidden().json(serde_json::json!({
+                    "error": format!("permission denied: {action} on `{shadow}`")
+                }))
+            }
+            PathResolveError::Auth(other) => unauthorized(other.to_string()),
+        })?;
+    Ok((claims, real))
 }
 
 // ---------------------------------------------------------------------------
 // Download
 // ---------------------------------------------------------------------------
 
-/// Turn a blocking reader into an async byte stream (blocking reads run on
-/// `spawn_blocking` so the runtime thread stays free).
-fn reader_stream(reader: Box<dyn Read + Send>) -> BoxStream<'static, Result<Bytes, std::io::Error>> {
+/// Whether a comma-separated encoding header explicitly lists `zrip` with `q > 0`.
+fn header_accepts_zrip(value: &str) -> bool {
+    value.split(',').any(|e| {
+        let mut parts = e.trim().split(';');
+        if !parts.next().unwrap_or("").trim().eq_ignore_ascii_case("zrip") {
+            return false;
+        }
+        !parts.any(|p| {
+            let p = p.trim();
+            p.len() > 2
+                && p[..2].eq_ignore_ascii_case("q=")
+                && p[2..].trim().parse::<f64>().map(|q| q <= 0.0).unwrap_or(false)
+        })
+    })
+}
+
+fn negotiate_download_format(state: &ServerState, headers: &HeaderMap) -> CompressionFormat {
+    if state.compression != CompressionFormat::Zrip {
+        return CompressionFormat::None;
+    }
+    let wants_zrip = if let Some(v) = headers
+        .get(HEADER_ACCEPT_COMPRESS)
+        .and_then(|v| v.to_str().ok())
+    {
+        header_accepts_zrip(v)
+    } else {
+        headers
+            .get(header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(header_accepts_zrip)
+            .unwrap_or(false)
+    };
+    if wants_zrip {
+        CompressionFormat::Zrip
+    } else {
+        CompressionFormat::None
+    }
+}
+
+/// Turn a blocking reader into an async byte stream, running both file reads
+/// and optional zstd compression inside `spawn_blocking`.
+fn body_stream(
+    reader: Box<dyn Read + Send>,
+    format: CompressionFormat,
+) -> Result<BoxStream<'static, Result<Bytes, std::io::Error>>, HttpResponse> {
+    let compressor = match format {
+        CompressionFormat::None => None,
+        CompressionFormat::Zrip => Some(
+            compressor_with_level(CompressionFormat::Zrip, ZRIP_DEFAULT_LEVEL)
+                .map_err(|_| HttpResponse::InternalServerError().finish())?,
+        ),
+    };
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     tokio::task::spawn_blocking(move || {
         let mut reader = reader;
-        let mut buf = vec![0u8; STREAM_BUF_SIZE];
+        let mut compressor = compressor;
         loop {
+            let mut buf = vec![0u8; STREAM_BUF_SIZE];
             match reader.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => {
+                    if let Some(comp) = compressor.as_mut() {
+                        let mut tail = Vec::new();
+                        match comp.finish(&mut tail) {
+                            Ok(()) => {
+                                if !tail.is_empty() {
+                                    let _ = tx.blocking_send(Ok(Bytes::from(tail)));
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.blocking_send(Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    e,
+                                )));
+                            }
+                        }
+                    }
+                    break;
+                }
                 Ok(n) => {
-                    if tx.blocking_send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
+                    buf.truncate(n);
+                    let chunk = if let Some(comp) = compressor.as_mut() {
+                        let mut out = Vec::new();
+                        match comp.compress(&buf, &mut out) {
+                            Ok(()) => {
+                                if out.is_empty() {
+                                    continue;
+                                }
+                                Bytes::from(out)
+                            }
+                            Err(e) => {
+                                let _ = tx.blocking_send(Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    e,
+                                )));
+                                break;
+                            }
+                        }
+                    } else {
+                        Bytes::from(buf)
+                    };
+                    if tx.blocking_send(Ok(chunk)).is_err() {
                         break;
                     }
                 }
@@ -151,47 +263,7 @@ fn reader_stream(reader: Box<dyn Read + Send>) -> BoxStream<'static, Result<Byte
             }
         }
     });
-    ReceiverStream::new(rx).boxed()
-}
-
-/// Optionally wrap a byte stream through the zrip compressor (shared behind
-/// an `Arc<Mutex<_>>` so the map closure and the finish step can both use it).
-fn maybe_compress<S>(
-    raw: S,
-    format: CompressionFormat,
-) -> BoxStream<'static, Result<Bytes, std::io::Error>>
-where
-    S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
-{
-    match format {
-        CompressionFormat::None => raw.boxed(),
-        CompressionFormat::Zrip => {
-            let compressor = Arc::new(std::sync::Mutex::new(
-                libfw_core::compress::compressor(CompressionFormat::Zrip).expect("zrip"),
-            ));
-            let map_c = compressor.clone();
-            raw.map(move |item| {
-                let mut out = Vec::new();
-                match item {
-                    Ok(chunk) => {
-                        let mut enc = map_c.lock().unwrap();
-                        enc.compress(&chunk, &mut out)
-                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                        Ok(Bytes::from(out))
-                    }
-                    Err(e) => Err(e),
-                }
-            })
-            .chain(futures::stream::once(async move {
-                let mut tail = Vec::new();
-                let mut enc = compressor.lock().unwrap();
-                enc.finish(&mut tail)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                Ok(Bytes::from(tail))
-            }))
-            .boxed()
-        }
-    }
+    Ok(ReceiverStream::new(rx).boxed())
 }
 
 /// `GET /file/{path}` and `HEAD /file/{path}`.
@@ -200,28 +272,29 @@ async fn file_download(
     state: web::Data<Arc<ServerState>>,
     path: web::Path<String>,
 ) -> HttpResponse {
-    let path = match validate_path(path.as_str()) {
-        Ok(p) => p,
+    let (_claims, path) = match resolve_and_authorize(&req, &state, path.as_str(), Action::Read) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Err(resp) = authorize(&req, &state, &path, libfw_core::auth::Action::Read) {
-        return resp;
-    }
 
     let meta = match state.storage.file_meta(&path).await {
         Ok(Some(m)) => m,
-        Ok(None) => return HttpResponse::NotFound().body(path),
+        Ok(None) => return HttpResponse::NotFound().body("file not found"),
+        Err(StorageError::Unsupported(msg)) => return HttpResponse::BadRequest().body(msg),
         Err(_) => return HttpResponse::InternalServerError().finish(),
     };
 
-    // If-None-Match → 304.
+    // If-None-Match → 304 (RFC 9110 §15.4.5: include ETag and Vary).
     if let Some(v) = req
         .headers()
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
     {
         if etag_matches_if_none_match(v, &meta.etag) {
-            return HttpResponse::NotModified().finish();
+            return HttpResponse::NotModified()
+                .insert_header((header::ETAG, meta.etag))
+                .insert_header((header::VARY, DOWNLOAD_VARY))
+                .finish();
         }
     }
 
@@ -277,22 +350,7 @@ async fn file_download(
         None => RangeSpec::full(meta.size),
     };
 
-    // Compression: only when the client advertises support for `zrip`.
-    let format = if state.compression == CompressionFormat::Zrip
-        && req
-            .headers()
-            .get(header::ACCEPT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| {
-                v.split(',')
-                    .any(|e| CompressionFormat::parse_header(e.trim()) == Some(CompressionFormat::Zrip))
-            })
-            .unwrap_or(false)
-    {
-        CompressionFormat::Zrip
-    } else {
-        CompressionFormat::None
-    };
+    let format = negotiate_download_format(&state, req.headers());
 
     let mut builder = if is_partial {
         HttpResponse::PartialContent()
@@ -303,7 +361,11 @@ async fn file_download(
         .insert_header((header::ACCEPT_RANGES, "bytes"))
         .insert_header((header::CONTENT_TYPE, "application/octet-stream"))
         .insert_header((header::ETAG, meta.etag.clone()))
+        .insert_header((header::VARY, DOWNLOAD_VARY))
         .insert_header((HEADER_COMPRESS, format.as_str()));
+    if format == CompressionFormat::Zrip {
+        builder.insert_header((header::CACHE_CONTROL, "no-transform"));
+    }
     if is_partial {
         builder.insert_header((header::CONTENT_RANGE, content_range_value(&spec, meta.size)));
     }
@@ -319,12 +381,65 @@ async fn file_download(
         Ok(r) => r,
         Err(_) => return HttpResponse::InternalServerError().finish(),
     };
-    builder.streaming(maybe_compress(reader_stream(reader), format))
+    match body_stream(reader, format) {
+        Ok(stream) => builder.streaming(stream),
+        Err(resp) => resp,
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Upload
 // ---------------------------------------------------------------------------
+
+async fn decompress_step(
+    decomp_slot: &mut Option<Box<dyn Decompressor>>,
+    slice: Option<Bytes>,
+) -> Result<(Vec<u8>, bool), HttpResponse> {
+    let Some(mut decomp) = decomp_slot.take() else {
+        return Err(HttpResponse::InternalServerError().finish());
+    };
+    let (returned_decomp, decoded, has_more) = tokio::task::spawn_blocking(move || {
+        if let Some(s) = slice {
+            if let Err(e) = decomp.push(&s) {
+                return (decomp, Err(e), false);
+            }
+        }
+        let mut out = Vec::new();
+        let mut more = false;
+        loop {
+            match decomp.next_frame(&mut out) {
+                Ok(true) => {
+                    if out.len() >= WRITE_COALESCE_BYTES {
+                        more = true;
+                        break;
+                    }
+                }
+                Ok(false) => break,
+                Err(e) => return (decomp, Err(e), false),
+            }
+        }
+        (decomp, Ok(out), more)
+    })
+    .await
+    .map_err(|_| HttpResponse::InternalServerError().finish())?;
+    *decomp_slot = Some(returned_decomp);
+    let out = decoded.map_err(|e| {
+        HttpResponse::BadRequest().body(format!("compressed stream invalid: {e}"))
+    })?;
+    Ok((out, has_more))
+}
+
+async fn finish_decompressor(
+    decomp_slot: &mut Option<Box<dyn Decompressor>>,
+) -> Result<(), HttpResponse> {
+    let Some(mut decomp) = decomp_slot.take() else {
+        return Ok(());
+    };
+    let res = tokio::task::spawn_blocking(move || decomp.finish_frames())
+        .await
+        .map_err(|_| HttpResponse::InternalServerError().finish())?;
+    res.map_err(|e| HttpResponse::BadRequest().body(format!("compressed stream truncated: {e}")))
+}
 
 /// `POST /file/{path}` — streaming upload with offset resume + compression.
 async fn file_upload(
@@ -333,12 +448,8 @@ async fn file_upload(
     path: web::Path<String>,
     body: web::Payload,
 ) -> HttpResponse {
-    let path = match validate_path(path.as_str()) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let claims = match authorize(&req, &state, &path, libfw_core::auth::Action::Write) {
-        Ok(c) => c,
+    let (claims, path) = match resolve_and_authorize(&req, &state, path.as_str(), Action::Write) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
 
@@ -363,24 +474,23 @@ async fn file_upload(
         .and_then(CompressionFormat::parse_header)
         .unwrap_or(CompressionFormat::None);
 
-    // `x-libfw-final` marks the request as the file's last chunk; only then
-    // can the server verify the committed size matches `meta.size`.
     let final_chunk = headers
         .get(HEADER_FINAL)
         .and_then(|v| v.to_str().ok())
         .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    // Concurrent "session" upload path: chunks carry their ABSOLUTE offset
-    // and are written into a shared per-session temp file (positional);
-    // only the final request commits. Absent → sequential per-request upload.
     if let Some(session) = headers
         .get(HEADER_SESSION)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
-        // Derive owner tag to isolate sessions per authenticated principal.
+        if session.len() > MAX_SESSION_ID_LEN {
+            return HttpResponse::BadRequest().body(format!(
+                "`{HEADER_SESSION}` exceeds maximum length of {MAX_SESSION_ID_LEN} bytes"
+            ));
+        }
         let owner: String = {
             use sha2::Digest;
             let digest = sha2::Sha256::digest(claims.sub.as_bytes());
@@ -416,59 +526,102 @@ async fn file_upload(
             Err(_) => return HttpResponse::BadRequest().body("invalid x-libfw-offset"),
         },
     };
+    let resume_offset = match mode {
+        WriteMode::Resume { offset } => offset,
+        _ => 0,
+    };
 
     let mut sink = match state.storage.write_stream(&path, mode).await {
         Ok(s) => s,
         Err(StorageError::AlreadyExists(_)) => return HttpResponse::Conflict().body("exists"),
+        Err(StorageError::WriteFailed { .. }) => {
+            return HttpResponse::PreconditionFailed().body("resume offset mismatch");
+        }
+        Err(StorageError::Unsupported(msg)) => return HttpResponse::BadRequest().body(msg),
         Err(_) => return HttpResponse::InternalServerError().finish(),
     };
 
-    let mut decomp = decompressor(format);
-    let mut out: Vec<u8> = Vec::new();
-    let mut written = 0u64;
+    let mut decomp = (format != CompressionFormat::None).then(|| decompressor(format));
+    let mut appended = 0u64;
     let mut stream = body;
 
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(c) => c,
-            Err(_) => {
-                let _ = sink.abort().await;
-                return HttpResponse::BadRequest().body("body stream error");
+    let write_res: Result<(), HttpResponse> = async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk
+                .map_err(|_| HttpResponse::BadRequest().body("body stream error"))?;
+            if decomp.is_some() {
+                let mut offset = 0usize;
+                while offset < chunk.len() {
+                    let end = (offset + MAX_PENDING_FRAME).min(chunk.len());
+                    let mut next_slice = Some(chunk.slice(offset..end));
+                    offset = end;
+                    loop {
+                        let (data, has_more) = decompress_step(&mut decomp, next_slice.take()).await?;
+                        if !data.is_empty() {
+                            appended = appended.saturating_add(data.len() as u64);
+                            let total = resume_offset.saturating_add(appended);
+                            if total > state.max_upload_size {
+                                return Err(
+                                    HttpResponse::PayloadTooLarge().body("upload too large")
+                                );
+                            }
+                            if total > meta.size {
+                                return Err(HttpResponse::BadRequest()
+                                    .body("uploaded bytes exceed declared size"));
+                            }
+                            sink.write(&data)
+                                .await
+                                .map_err(|_| HttpResponse::InternalServerError().finish())?;
+                        }
+                        if !has_more {
+                            break;
+                        }
+                    }
+                }
+            } else if !chunk.is_empty() {
+                appended = appended.saturating_add(chunk.len() as u64);
+                let total = resume_offset.saturating_add(appended);
+                if total > state.max_upload_size {
+                    return Err(HttpResponse::PayloadTooLarge().body("upload too large"));
+                }
+                if total > meta.size {
+                    return Err(
+                        HttpResponse::BadRequest().body("uploaded bytes exceed declared size")
+                    );
+                }
+                sink.write(&chunk)
+                    .await
+                    .map_err(|_| HttpResponse::InternalServerError().finish())?;
             }
-        };
-        written += chunk.len() as u64;
-        if written > state.max_upload_size {
-            let _ = sink.abort().await;
-            return HttpResponse::PayloadTooLarge().body("upload too large");
         }
-        if let Err(e) = decomp.decompress(&chunk, &mut out) {
-            let _ = sink.abort().await;
-            return HttpResponse::BadRequest().body(format!("compressed stream invalid: {e}"));
-        }
-        let data = std::mem::take(&mut out);
-        if !data.is_empty() && sink.write(&data).await.is_err() {
-            let _ = sink.abort().await;
-            return HttpResponse::InternalServerError().finish();
-        }
+        finish_decompressor(&mut decomp).await?;
+        Ok(())
     }
-    if let Err(e) = decomp.finish(&mut out) {
+    .await;
+
+    if let Err(resp) = write_res {
         let _ = sink.abort().await;
-        return HttpResponse::BadRequest().body(format!("compressed stream truncated: {e}"));
+        return resp;
     }
-    if !out.is_empty() && sink.write(&out).await.is_err() {
+
+    let final_size = resume_offset.saturating_add(appended);
+    if final_chunk && final_size != meta.size {
         let _ = sink.abort().await;
-        return HttpResponse::InternalServerError().finish();
+        return HttpResponse::BadRequest().body("final chunk size mismatch");
     }
 
     match sink.commit().await {
-        Ok(committed) => HttpResponse::Created().json(serde_json::json!({ "file": committed })),
+        Ok(mut committed) => {
+            committed.path = state.expose_path(&committed.path);
+            HttpResponse::Created().json(serde_json::json!({ "file": committed }))
+        }
+        Err(StorageError::AlreadyExists(_)) => HttpResponse::Conflict().body("exists"),
         Err(_) => HttpResponse::InternalServerError().finish(),
     }
 }
 
-/// Handle one request of the concurrent "session" upload protocol. Data
-/// chunks write at their ABSOLUTE offset into a shared per-session temp; the
-/// `x-libfw-final` request verifies the size and commits.
+/// Handle one request of the concurrent "session" upload protocol.
+#[allow(clippy::too_many_arguments)]
 async fn upload_session_actix(
     state: &ServerState,
     path: &str,
@@ -501,58 +654,129 @@ async fn upload_session_actix(
     {
         Ok(s) => s,
         Err(StorageError::AlreadyExists(_)) => return HttpResponse::Conflict().body("exists"),
+        Err(StorageError::TooManySessions) => {
+            return HttpResponse::TooManyRequests().body("too many concurrent upload sessions");
+        }
+        Err(StorageError::Unsupported(msg)) => return HttpResponse::BadRequest().body(msg),
         Err(_) => return HttpResponse::InternalServerError().finish(),
     };
 
-    let mut decomp = decompressor(format);
-    let mut out: Vec<u8> = Vec::new();
-    let mut written = 0u64;
-    while let Some(chunk) = body.next().await {
-        let chunk = match chunk {
-            Ok(c) => c,
-            Err(_) => {
-                let _ = sink.abort().await;
-                return HttpResponse::BadRequest().body("body stream error");
-            }
+    let status_probe = headers
+        .get(HEADER_SESSION_STATUS)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("probe")
+        })
+        .unwrap_or(false);
+    if status_probe {
+        let ranges = match sink.received_ranges().await {
+            Ok(r) => r,
+            Err(_) => return HttpResponse::InternalServerError().finish(),
         };
-        if let Err(e) = decomp.decompress(&chunk, &mut out) {
-            let _ = sink.abort().await;
-            return HttpResponse::BadRequest().body(format!("compressed stream invalid: {e}"));
+        drop(sink);
+        let ranges: Vec<[u64; 2]> = ranges.into_iter().map(|r| [r.start, r.end]).collect();
+        return HttpResponse::Ok().json(serde_json::json!({ "ranges": ranges }));
+    }
+
+    let mut decomp = (format != CompressionFormat::None).then(|| decompressor(format));
+    let mut written = 0u64;
+    let mut disconnected = false;
+    let mut pending = Vec::with_capacity(WRITE_COALESCE_BYTES);
+
+    let write_res: Result<(), HttpResponse> = async {
+        while let Some(chunk) = body.next().await {
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(_) => {
+                    disconnected = true;
+                    return Err(HttpResponse::BadRequest().body("body stream error"));
+                }
+            };
+            if decomp.is_some() {
+                let mut offset = 0usize;
+                while offset < chunk.len() {
+                    let end = (offset + MAX_PENDING_FRAME).min(chunk.len());
+                    let mut next_slice = Some(chunk.slice(offset..end));
+                    offset = end;
+                    loop {
+                        let (data, has_more) = decompress_step(&mut decomp, next_slice.take()).await?;
+                        if !data.is_empty() {
+                            pending.extend_from_slice(&data);
+                            if pending.len() >= WRITE_COALESCE_BYTES {
+                                let abs = base_offset.saturating_add(written);
+                                let end = abs.saturating_add(pending.len() as u64);
+                                if end > state.max_upload_size {
+                                    return Err(
+                                        HttpResponse::PayloadTooLarge().body("upload too large")
+                                    );
+                                }
+                                if end > meta.size {
+                                    return Err(HttpResponse::BadRequest()
+                                        .body("uploaded bytes exceed declared size"));
+                                }
+                                sink.write_at(abs, &pending)
+                                    .await
+                                    .map_err(|_| HttpResponse::InternalServerError().finish())?;
+                                written = written.saturating_add(pending.len() as u64);
+                                pending.clear();
+                            }
+                        }
+                        if !has_more {
+                            break;
+                        }
+                    }
+                }
+            } else if !chunk.is_empty() {
+                pending.extend_from_slice(&chunk);
+                if pending.len() >= WRITE_COALESCE_BYTES {
+                    let abs = base_offset.saturating_add(written);
+                    let end = abs.saturating_add(pending.len() as u64);
+                    if end > state.max_upload_size {
+                        return Err(HttpResponse::PayloadTooLarge().body("upload too large"));
+                    }
+                    if end > meta.size {
+                        return Err(
+                            HttpResponse::BadRequest().body("uploaded bytes exceed declared size")
+                        );
+                    }
+                    sink.write_at(abs, &pending)
+                        .await
+                        .map_err(|_| HttpResponse::InternalServerError().finish())?;
+                    written = written.saturating_add(pending.len() as u64);
+                    pending.clear();
+                }
+            }
         }
-        let data = std::mem::take(&mut out);
-        if !data.is_empty() {
+        finish_decompressor(&mut decomp).await?;
+        if !pending.is_empty() {
             let abs = base_offset.saturating_add(written);
-            let end = abs.saturating_add(data.len() as u64);
+            let end = abs.saturating_add(pending.len() as u64);
             if end > state.max_upload_size {
-                let _ = sink.abort().await;
-                return HttpResponse::PayloadTooLarge().body("upload too large");
+                return Err(HttpResponse::PayloadTooLarge().body("upload too large"));
             }
             if end > meta.size {
-                let _ = sink.abort().await;
-                return HttpResponse::BadRequest().body("uploaded bytes exceed declared size");
+                return Err(
+                    HttpResponse::BadRequest().body("uploaded bytes exceed declared size")
+                );
             }
-            if sink.write_at(abs, &data).await.is_err() {
-                let _ = sink.abort().await;
-                return HttpResponse::InternalServerError().finish();
-            }
-            written = written.saturating_add(data.len() as u64);
+            sink.write_at(abs, &pending)
+                .await
+                .map_err(|_| HttpResponse::InternalServerError().finish())?;
+            pending.clear();
         }
+        Ok(())
     }
-    if let Err(e) = decomp.finish(&mut out) {
+    .await;
+
+    if let Err(resp) = write_res {
+        if disconnected {
+            // Preserve the shared session temp and sidecar on disconnect for resume.
+            drop(sink);
+            return resp;
+        }
         let _ = sink.abort().await;
-        return HttpResponse::BadRequest().body(format!("compressed stream truncated: {e}"));
-    }
-    if !out.is_empty() {
-        let abs = base_offset.saturating_add(written);
-        let end = abs.saturating_add(out.len() as u64);
-        if end > meta.size {
-            let _ = sink.abort().await;
-            return HttpResponse::BadRequest().body("uploaded bytes exceed declared size");
-        }
-        if sink.write_at(abs, &out).await.is_err() {
-            let _ = sink.abort().await;
-            return HttpResponse::InternalServerError().finish();
-        }
+        return resp;
     }
 
     if final_chunk {
@@ -563,9 +787,27 @@ async fn upload_session_actix(
                 return HttpResponse::BadRequest().body("commit size mismatch");
             }
         }
+        let received = match sink.received_ranges().await {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = sink.abort().await;
+                return HttpResponse::InternalServerError().finish();
+            }
+        };
+        if !received.is_empty() {
+            let covered: u64 = received.iter().map(|r| r.end.saturating_sub(r.start)).sum();
+            if covered != meta.size {
+                let _ = sink.abort().await;
+                return HttpResponse::BadRequest().body("commit missing blocks");
+            }
+        }
         match sink.commit().await {
-            Ok(committed) => {
-                return HttpResponse::Created().json(serde_json::json!({ "file": committed }))
+            Ok(mut committed) => {
+                committed.path = state.expose_path(&committed.path);
+                return HttpResponse::Created().json(serde_json::json!({ "file": committed }));
+            }
+            Err(StorageError::AlreadyExists(_)) => {
+                return HttpResponse::Conflict().body("exists");
             }
             Err(_) => return HttpResponse::InternalServerError().finish(),
         }
@@ -574,23 +816,27 @@ async fn upload_session_actix(
 }
 
 // ---------------------------------------------------------------------------
-// Directory listing
+// Directory listing & capabilities
 // ---------------------------------------------------------------------------
 
 async fn dir_list_inner(
     req: &HttpRequest,
     state: &web::Data<Arc<ServerState>>,
-    path: &str,
+    shadow: &str,
 ) -> HttpResponse {
-    let path = match validate_path(path) {
-        Ok(p) => p,
+    let (_claims, path) = match resolve_and_authorize(req, state, shadow, Action::Read) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Err(resp) = authorize(req, state, &path, libfw_core::auth::Action::Read) {
-        return resp;
-    }
     match state.storage.list_dir(&path).await {
-        Ok(entries) => HttpResponse::Ok().json(entries),
+        Ok(mut entries) => {
+            for entry in &mut entries {
+                entry.path = state.expose_path(&entry.path);
+            }
+            HttpResponse::Ok().json(entries)
+        }
+        Err(StorageError::NotFound(_)) => HttpResponse::NotFound().body("file not found"),
+        Err(StorageError::Unsupported(msg)) => HttpResponse::BadRequest().body(msg),
         Err(_) => HttpResponse::InternalServerError().finish(),
     }
 }
@@ -610,6 +856,11 @@ async fn dir_list_root(req: HttpRequest, state: web::Data<Arc<ServerState>>) -> 
     dir_list_inner(&req, &state, "").await
 }
 
+/// `GET /capabilities` — public capability advertisement.
+async fn capabilities(state: web::Data<Arc<ServerState>>) -> HttpResponse {
+    HttpResponse::Ok().json(state.capabilities())
+}
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -621,12 +872,12 @@ async fn main() -> std::io::Result<()> {
     let port: u16 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(8081);
     std::fs::create_dir_all(&root)?;
 
-    // `LIBFW_TEMP_DIR` keeps in-flight upload temps out of the served tree
-    // (useful when the root is rsynced, indexed or served by something else).
+    // `LIBFW_TEMP_DIR` keeps in-flight upload temps out of the served tree.
     let mut storage = FsStorage::new(&root);
     if let Some(dir) = std::env::var_os("LIBFW_TEMP_DIR") {
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir)?;
+        let dir = dir.canonicalize().unwrap_or(dir);
         println!("upload temps: {} (outside the served tree)", dir.display());
         storage = storage.with_temp_dir(dir);
     }
@@ -638,6 +889,7 @@ async fn main() -> std::io::Result<()> {
             .validator(PathValidator::new())
             .build(),
     );
+    state.spawn_stale_session_cleanup();
 
     let addr = format!("127.0.0.1:{port}");
     println!("libfw actix-web server listening on {addr}, storage root: {root}");
@@ -651,6 +903,7 @@ async fn main() -> std::io::Result<()> {
             .route("/file/{path:.*}", web::post().to(file_upload))
             .route("/dir", web::get().to(dir_list_root))
             .route("/dir/{path:.*}", web::get().to(dir_list))
+            .route("/capabilities", web::get().to(capabilities))
     })
     .bind(addr)?
     .run()

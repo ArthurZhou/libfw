@@ -19,14 +19,11 @@
 //! dimension in the ramp order would never be reached and the chunk would stay
 //! pinned at the advertised minimum (256 KiB) on every link.
 //!
-//! A fresh ramp is *seeded* with the client's configured chunk
-//! (`ClientConfig::chunk_size`), not with the advertised minimum: the first
-//! round of an upload slices the remaining file with whatever size the table
-//! holds when it starts, so seeding at 256 KiB meant a single request per
-//! 256 KiB for the whole file — the measured symptom being that a faster link
-//! got *slower*, because per-request overhead (a round trip, an auth check, a
-//! fresh compression context, a positional write) dominated the payload. The
-//! link-derived size then corrects the seed on the first measurement window.
+//! A fresh ramp is seeded with the client's configured chunk size
+//! (`ClientConfig::chunk_size`), rather than the advertised minimum, so initial
+//! requests amortize per-request overhead (RTT, auth, compression context,
+//! positional write). The link-derived size then adjusts the seed on the first
+//! measurement window.
 //!
 //! # Lifetime of a tuning result
 //!
@@ -454,34 +451,14 @@ pub fn bdp_bytes(mbps: f64, rtt_ms: f64) -> u64 {
 
 /// Minimum transfer time one chunk should represent (ms).
 ///
-/// One chunk should carry about this much of the link's throughput, so a
-/// wide/faster link gets few big requests (less per-request overhead, better
-/// per-request compression) while a narrow link keeps the advertised minimum
-/// (fine granularity, bounded memory).
+/// Each chunk carries at least this much link time so per-request overhead
+/// (round trip, auth check, compression context, positional write, and
+/// server-side range bookkeeping) is amortized while still providing fine
+/// granularity for the in-flight window.
 ///
-/// 400 ms, not 100 ms: a request is not free. Each chunk costs a round trip,
-/// an auth check, a fresh zstd context on both ends, a positional write and a
-/// range-bookkeeping update on the server, so a 100 ms payload does not
-/// amortize it. That is not theoretical — on a real LAN/NAS link the
-/// 100 ms profile issued several times more requests for the same bytes and
-/// finished *slower* than a large-chunk profile, i.e. the transport was
-/// throughput-limited by its own request rate rather than by the link. 400 ms
-/// amortizes the overhead while still giving ~2.5 requests per second per
-/// in-flight slot, far more resolution than a window of 2–8 needs to keep a
-/// pipe full.
-///
-/// Deliberately *throughput-only* when no latency sample exists: an RTT term
-/// would make a single chunk as big as the whole bandwidth-delay product,
-/// which immediately satisfies the ramp's BDP rule and freezes cross-file
-/// concurrency at 1. Uploads used to be in exactly that position (XHR exposes
-/// no TTFB, so no RTT could be sampled) and the span had to be a fixed guess.
-///
-/// That is no longer true — [`crate::upload`] now derives a latency sample from
-/// a completed request's duration — so [`chunk_for_link_with_rtt`] can also
-/// take the round trip into account. This constant remains the floor: a chunk
-/// should never represent *less* than this much link time, because the
-/// per-request overhead (RTT, auth, a fresh zstd context, a positional write,
-/// a range-bookkeeping update) is what it amortizes.
+/// When an RTT sample is available, [`chunk_for_link_with_rtt`] uses
+/// `max(TARGET_CHUNK_SPAN_MS, rtt_ms)` so a single chunk spans at least one
+/// round trip on high-latency links.
 pub const TARGET_CHUNK_SPAN_MS: f64 = 400.0;
 
 /// Boundary the derived chunk size is rounded down to (bytes).
@@ -503,19 +480,10 @@ pub fn chunk_for_link(mbps: f64, range: &IntRange, budget_max: u64) -> u64 {
 
 /// [`chunk_for_link`] with an optional latency sample.
 ///
-/// With a round trip available the chunk is sized to at least one BDP, because
-/// that is what makes a *single* request able to fill the pipe: on a
-/// 24 Mbit/s, 400 ms link the BDP is 1.2 MB, and the measured 64 MiB upload
-/// spent 6.1 s issuing 2–6 MiB requests whose count — not whose size — was the
-/// bottleneck (each request cost a full round trip, and the ramp could only
-/// grow the size by 1.5× per second). Sizing the chunk from the *product* of
-/// throughput and latency converges in one window instead of five, and it is
-/// the same rule the window uses, so the two dimensions stop fighting: a chunk
-/// that spans one round trip needs exactly [one slot] to saturate the link,
-/// and the window keeps whatever parallelism the BDP is worth.
-///
-/// Still bounded by the span rule's floor (a chunk never represents less than
-/// [`TARGET_CHUNK_SPAN_MS`] of link time) and by the request budget.
+/// When a round-trip latency sample is available, the chunk spans at least one
+/// round trip (`max(TARGET_CHUNK_SPAN_MS, rtt_ms)`) so individual requests can
+/// saturate high-latency links without multiplying per-request overhead.
+/// Always clamped to the server's advertised range and `budget_max`.
 pub fn chunk_for_link_with_rtt(
     mbps: f64,
     rtt_ms: Option<f64>,
@@ -1054,10 +1022,25 @@ impl TuningEngine {
     /// Returns the parameters the transfer should start with. With tuning
     /// disabled this is the static config-derived table, so callers can
     /// always use the result.
+    /// Start a transfer using `now_ms` for both monotonic window timing and
+    /// cache TTL checks (convenience wrapper for tests).
     pub fn begin_transfer(
         &mut self,
         caps: &Capabilities,
         now_ms: f64,
+        static_params: &TuneParams,
+    ) -> TuneParams {
+        self.begin_transfer_at(caps, now_ms, now_ms, static_params)
+    }
+
+    /// Start a transfer with separate monotonic (`mono_ms`) and wall-clock
+    /// (`wall_ms`) timestamps so window durations are immune to clock jumps
+    /// while persisted cache entries expire by wall clock.
+    pub fn begin_transfer_at(
+        &mut self,
+        caps: &Capabilities,
+        mono_ms: f64,
+        wall_ms: f64,
         static_params: &TuneParams,
     ) -> TuneParams {
         self.caps = Some(caps.clone());
@@ -1065,7 +1048,7 @@ impl TuningEngine {
         self.windows_closed = 0;
         self.window_errors = 0;
         self.window_done_base = 0;
-        self.window_start_ms = now_ms;
+        self.window_start_ms = mono_ms;
         self.auto_level_benchmarked = false;
         self.auto_level = None;
         self.post_degrade_settle = false;
@@ -1102,7 +1085,7 @@ impl TuningEngine {
         });
         let reusable = match in_memory {
             Some(settled) => Some(settled),
-            None => self.load_cached_settle(now_ms, caps),
+            None => self.load_cached_settle(wall_ms, caps),
         };
         match reusable {
             Some(settled) => {
@@ -1124,15 +1107,34 @@ impl TuningEngine {
         self.params.clone()
     }
 
-    /// Feed one measurement sample; the engine evaluates exactly one window
-    /// per [`TUNE_WINDOW_MS`] of wall clock and may return a tuning event.
+    /// Reset the active measurement window after a pause so idle time during
+    /// the pause does not deflate measured throughput.
+    pub fn on_resume(&mut self, mono_ms: f64, done_bytes: u64) {
+        self.window_start_ms = mono_ms;
+        self.window_done_base = done_bytes;
+    }
+
+    /// Feed one measurement sample; the engine evaluates one window per
+    /// [`TUNE_WINDOW_MS`] and may return a tuning event.
     ///
-    /// `done_bytes` is the absolute transferred count (the engine computes
-    /// the window delta), `rtt_ms` an optional TTFB sample, `error` whether
-    /// a chunk/round failed in this window.
+    /// Uses `now_ms` for both monotonic window timing and cache persistence
+    /// (convenience wrapper for tests).
     pub fn tick(
         &mut self,
         now_ms: f64,
+        done_bytes: u64,
+        rtt_ms: Option<f64>,
+        error: bool,
+    ) -> Option<TuneEvent> {
+        self.tick_at(now_ms, now_ms, done_bytes, rtt_ms, error)
+    }
+
+    /// Feed one measurement sample with separate monotonic (`mono_ms`) and
+    /// wall-clock (`wall_ms`) timestamps.
+    pub fn tick_at(
+        &mut self,
+        mono_ms: f64,
+        wall_ms: f64,
         done_bytes: u64,
         rtt_ms: Option<f64>,
         error: bool,
@@ -1150,7 +1152,7 @@ impl TuningEngine {
             }
             self.rtt_ewma = Some(new_ewma);
         }
-        let elapsed = now_ms - self.window_start_ms;
+        let elapsed = mono_ms - self.window_start_ms;
         if elapsed < TUNE_WINDOW_MS {
             return None;
         }
@@ -1170,16 +1172,12 @@ impl TuningEngine {
             self.stats.rtt_ms = rtt;
         }
 
-        // Size the next chunk from the link we just measured: a wider/faster
-        // link gets bigger chunks (fewer requests, better per-request
-        // compression), a narrow one keeps the advertised minimum. This runs
-        // on every window — including after the ramp settles — so the chunk
-        // size tracks the link for the whole transfer, not only while the
-        // window and concurrency dimensions are still being ramped.
+        // Size the next chunk from the measured link on every window so chunk
+        // granularity tracks bandwidth throughout the transfer.
         self.retune_chunk_size(mbps, &caps);
 
         // BDP / RTT saturation only applies while actively ramping: a
-        // Degraded phase's "stability windows" (or a settled reuse) must not
+        // Degraded phase's stability windows (or a settled reuse) must not
         // be cut short by a tiny-BDP computation on near-zero traffic.
         let ramping = self.phase == TunePhase::Ramping;
         let input = RampInput {
@@ -1218,17 +1216,20 @@ impl TuningEngine {
                 self.dim = next_dim(self.dim);
             }
             RampAction::Settle => {
+                if self.phase == TunePhase::Degraded {
+                    self.post_degrade_settle = true;
+                }
                 self.phase = TunePhase::Settled;
                 self.low_gain_windows = 0;
-                // Remember this settle for the *next* transfer of this same
-                // client, and persist it for later visits (bounded by the
-                // cache TTL). A post-degrade settle is excluded: its halved
-                // parameters are not a good reuse baseline.
+                // Remember this settle for the next transfer of this client
+                // and persist it for later visits (bounded by the cache TTL).
+                // A post-degrade settle is excluded so halved parameters are
+                // never persisted as an optimal baseline.
                 if !self.post_degrade_settle {
                     self.settled = Some(self.params.clone());
                     self.settled_caps_hash = self.caps_hash.clone();
                     self.settled_direction = Some(self.direction);
-                    self.save_cached_settle(now_ms);
+                    self.save_cached_settle(wall_ms);
                 }
             }
             RampAction::Degrade => {
@@ -1243,11 +1244,6 @@ impl TuningEngine {
                     self.degraded_windows += 1;
                     if self.degraded_windows >= 2 {
                         self.phase = TunePhase::Settled;
-                        // Mark that we settled from a degraded hold so that
-                        // `transfer_end` does NOT persist the reduced params
-                        // as the tuned baseline — the next ramp will
-                        // re-explore from the minimums and cache only after
-                        // a full convergence.
                         self.post_degrade_settle = true;
                     }
                 }
@@ -1255,7 +1251,7 @@ impl TuningEngine {
         }
 
         // Reset the window accumulator.
-        self.window_start_ms = now_ms;
+        self.window_start_ms = mono_ms;
         self.window_done_base = done_bytes;
         self.window_errors = 0;
 
@@ -1370,20 +1366,12 @@ impl TuningEngine {
         advertised.min(hard).max(1)
     }
 
-    /// Largest chunk size one *request* may use.
+    /// Largest chunk size one request may use:
+    /// `HARD_MAX_IN_FLIGHT_BYTES / concurrency`, capped at
+    /// [`HARD_MAX_CHUNK_SIZE`].
     ///
-    /// The old rule divided [`HARD_MAX_IN_FLIGHT_BYTES`] by
-    /// `concurrency × widest window`, which made the chunk size a hostage of
-    /// the parallelism knobs: the built-in 4 × 8 table capped it at 8 MiB, and
-    /// every window raise *shrank* the maximum chunk further — so a link that
-    /// was keeping up got smaller requests, i.e. more of the overhead the chunk
-    /// size exists to amortize.
-    ///
-    /// A chunk is a request granularity, not a concurrency knob. The cap is now
-    /// "one chunk must fit the budget for every in-flight file"
-    /// (`HARD_MAX_IN_FLIGHT_BYTES / concurrency`, itself capped by
-    /// [`HARD_MAX_CHUNK_SIZE`]), and [`Self::enforce_in_flight_budget`] trades
-    /// the *window* down when the product no longer fits.
+    /// [`Self::enforce_in_flight_budget`] trades the per-file window down when
+    /// `concurrency × window × chunk_size` exceeds the total in-flight budget.
     fn max_chunk_for_request(&self) -> u64 {
         let per_file = HARD_MAX_IN_FLIGHT_BYTES / self.params.concurrency.max(1) as u64;
         per_file
@@ -1391,23 +1379,12 @@ impl TuningEngine {
             .min(HARD_MAX_CHUNK_SIZE as u64)
     }
 
-    /// Point the chunk size at the measured link (see [`chunk_for_link`]).
+    /// Adjust the chunk size to match the measured link (see [`chunk_for_link`]).
     ///
-    /// Growth is capped at 1.5× per window; shrinking needs the estimate to
-    /// drop by half. Both exist for the same reason: every move re-aligns the
-    /// remaining upload blocks / download batches, and a link that hovers
-    /// around a size boundary must not flip the size every window. Measured on
-    /// a throttled 300 ms-RTT link, letting the chunk jump straight to the
-    /// estimate changed nothing (15.1 s vs 15.3 s for 96 MiB) — the transfer is
-    /// bounded by per-byte cost there, not by how fast the size converges — so
-    /// the damped version is kept: it is the one with a proven behaviour.
-    ///
-    /// The one case the damping must NOT apply to is the first sizing of a
-    /// transfer: the seed chunk is a client guess, and holding it for a 1.5×
-    /// step per second is what left a 64 MiB upload on a 400 ms link stuck at
-    /// 10 MiB/s for its whole duration. Once a latency sample exists the
-    /// estimate is a direct measurement of the link, so the first move to an
-    /// RTT-sized chunk is taken in full.
+    /// Growth is damped to 1.5× per window and shrinking requires the estimate
+    /// to drop by half, avoiding oscillation near size boundaries. The first
+    /// RTT-informed sizing of a transfer jumps directly to the measured target
+    /// so the initial seed is replaced immediately.
     fn retune_chunk_size(&mut self, mbps: f64, caps: &Capabilities) {
         let rtt = self.rtt_ewma.filter(|r| *r > 0.0);
         let target = chunk_for_link_with_rtt(
@@ -1442,18 +1419,10 @@ impl TuningEngine {
 
     /// Keep `concurrency × window × chunk` inside the in-flight byte budget.
     ///
-    /// Applied to the ramp-start table and after every raise / chunk re-size,
-    /// so no sequence of server-advertised values can push the engine past its
-    /// memory budget.
-    ///
-    /// The **window** is the dimension that gives way first. Clamping the chunk
-    /// size instead (the old behaviour) is the opposite trade: it reduces bytes
-    /// per request and therefore *increases* request count — the exact cost the
-    /// chunk size exists to avoid — while a smaller window merely means fewer
-    /// concurrent requests, and a handful of large chunks fills a
-    /// bandwidth-delay product as well as many small ones. The window has a
-    /// floor of two, though: one request in flight cannot hide latency, so a
-    /// table that not even that fits shrinks the chunk back down instead.
+    /// Applied to the ramp-start table and after every raise or chunk resize.
+    /// The per-file window gives way first (down to [`MIN_IN_FLIGHT_WINDOW`])
+    /// to preserve larger request granularity; if even two in-flight chunks
+    /// per file exceed the budget, the chunk size is reduced to fit.
     fn enforce_in_flight_budget(&mut self) {
         let concurrency = self.params.concurrency.max(1) as u64;
         let max_chunk = self.max_chunk_for_request();
@@ -1634,8 +1603,30 @@ fn benchmark_levels(sample: &[u8], levels: &[i32]) -> Vec<(i32, usize, f64)> {
         .collect()
 }
 
-/// Wall clock (epoch ms). WASM: `Date.now()`; native: `std::time`.
+/// Monotonic clock (ms) for elapsed durations, RTTs, and stall watchdogs.
+///
+/// WASM: `window.performance.now()` (falling back to `Date.now()`).
+/// Native: `std::time::Instant` elapsed since process-local epoch.
 pub fn now_ms() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| w.performance())
+            .map(|p| p.now())
+            .unwrap_or_else(js_sys::Date::now)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64() * 1_000.0
+    }
+}
+
+/// Wall clock (Unix epoch ms), used for persisted cache timestamps
+/// (`TuneCache::saved_at_ms`) and HTTP-date `Retry-After` parsing.
+pub fn wall_clock_ms() -> f64 {
     #[cfg(target_arch = "wasm32")]
     {
         js_sys::Date::now()
@@ -1792,10 +1783,8 @@ mod tests {
 
     #[test]
     fn rtt_sample_sizes_chunk_and_window_in_one_window() {
-        // The regression this guards: a 64 MiB upload on a 24 Mbit/s + 300 ms
-        // link took 6.1 s because the chunk stayed near its 2 MiB seed and the
-        // window walked 1 → 2 → 4 → 8 one window per second. With a latency
-        // sample the first window must already size both from the BDP.
+        // With a latency sample, the first window sizes both chunk and window
+        // from the measured throughput and RTT.
         let mut e = engine();
         // First window: 2 MB in 1 s ≈ 16 Mbps.
         let ev = e.tick(1_000.0, 2_000_000, Some(300.0), false).unwrap();
@@ -2183,11 +2172,9 @@ mod tests {
     }
 
     #[test]
-    fn a_configured_chunk_larger_than_the_old_budget_is_honoured() {
-        // The old cap was `budget / (concurrency × window)` = 8 MiB for the
-        // default 4 × 8 table, so a client that asked for 16 MiB silently got
-        // 8 MiB — the "the chunk never grows" half of the slow-transfer
-        // report. One chunk per in-flight file is the rule now.
+    fn configured_chunk_within_per_file_budget_is_honoured() {
+        // Per-request chunk cap is `HARD_MAX_IN_FLIGHT_BYTES / concurrency`,
+        // so a 16 MiB configured chunk with concurrency 4 is preserved.
         let mut caps_wide = caps();
         caps_wide.limits.concurrency = IntRange {
             default: 4,

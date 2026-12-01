@@ -57,6 +57,9 @@ pub struct FsStorage {
     /// behind a short critical section, instead of being loaded into each
     /// sink at open time.
     sessions: SessionRegistry,
+    /// Per-owner locks serializing new session creation and quota checks so
+    /// concurrent cold-start requests cannot bypass [`MAX_SESSIONS_PER_DIR`].
+    owner_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 /// The session registry type (also handed to [`FsSink`] so a finishing sink
@@ -67,11 +70,11 @@ type SessionRegistry = Arc<std::sync::Mutex<HashMap<PathBuf, Arc<SessionState>>>
 ///
 /// Held behind an `Arc` in [`FsStorage::sessions`], so all chunk requests for a
 /// temp see one authoritative range list.
-pub(crate) struct SessionState {    /// The ranges received so far, guarded by a short-lived async mutex.
+pub(crate) struct SessionState {
+    /// The ranges received so far, guarded by a short-lived async mutex.
     ///
-    /// The lock is taken only to merge a range and persist the sidecar —
-    /// never for the duration of a request's body write, which is what used to
-    /// serialize a whole upload to one block at a time.
+    /// The lock is held only to merge a range and persist the sidecar, keeping
+    /// concurrent chunk writes parallel.
     ranges: tokio::sync::Mutex<SessionRanges>,
 }
 
@@ -104,20 +107,23 @@ impl SessionState {
         self.ranges.lock().await.ranges.clone()
     }
 
-    /// The sidecar path this session persists to (`None` once retired).
-    async fn blocks_path(&self) -> Option<PathBuf> {
-        self.ranges.lock().await.blocks_path.clone()
+    /// Retire the sidecar path and return the previous path, if any.
+    async fn take_blocks_path(&self) -> Option<PathBuf> {
+        self.ranges.lock().await.blocks_path.take()
     }
 }
 
 impl FsStorage {
     /// Create a backend serving files under `root`.
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
         FsStorage {
-            root: root.into(),
+            root,
             temp_dir: None,
             locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            owner_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -126,7 +132,7 @@ impl FsStorage {
     /// Useful when the storage root is itself served by another process
     /// (rsync, `ls`, a media scanner) or lives on a filesystem where dotfiles
     /// are not hidden: nothing half-written ever appears inside it. Temps are
-    /// namespaced by the SHA-free [`path_tag`] of the virtual path, so two
+    /// namespaced by a stable FNV-1a `path_tag` of the virtual path, so two
     /// same-named targets in different directories never collide.
     ///
     /// When `dir` is on a different filesystem than the root, `commit` falls
@@ -137,7 +143,17 @@ impl FsStorage {
     /// directories unless it is hidden (any path starting with `.libfw` is
     /// hidden automatically).
     pub fn with_temp_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.temp_dir = Some(dir.into());
+        let dir = dir.into();
+        let dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| {
+            if dir.is_relative() {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&dir))
+                    .unwrap_or(dir)
+            } else {
+                dir
+            }
+        });
+        self.temp_dir = Some(dir);
         self
     }
 
@@ -191,7 +207,7 @@ impl FsStorage {
 
     /// Get (or create) the mutex guarding `path`.
     fn lock_for(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.locks.lock().expect("lock registry poisoned");
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
         // Drop entries no sink holds anymore so the registry cannot grow
         // without bound across many short-lived sessions.
         if map.len() > 1024 {
@@ -200,6 +216,56 @@ impl FsStorage {
         map.entry(path.to_path_buf())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    /// Get (or create) the mutex serializing new session creation for `owner`.
+    fn owner_lock(&self, owner: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.owner_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 1024 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        map.entry(owner.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Count all live session temps belonging to `owner` across the storage
+    /// root (and configured temp directory, if any).
+    async fn count_owner_sessions(&self, owner: &str) -> Result<usize, StorageError> {
+        if let Some(dir) = &self.temp_dir {
+            return count_live_sessions_in_dir(dir, owner).await;
+        }
+        let prefix = format!(".libfw-sess-{owner}-");
+        let mut n = 0usize;
+        let mut stack = vec![self.root.clone()];
+        while let Some(dir) = stack.pop() {
+            let mut rd = match tokio::fs::read_dir(&dir).await {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(StorageError::Other(e)),
+            };
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let ft = match entry.file_type().await {
+                    Ok(ft) => ft,
+                    Err(_) => continue,
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    stack.push(entry.path());
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with(&prefix)
+                    && !name.ends_with(".blocks")
+                    && !name.ends_with(".blocks.tmp")
+                {
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
     }
 
     /// Resolve a virtual path against the root (pure text — no I/O).
@@ -262,28 +328,7 @@ impl FsStorage {
     /// [`FsStorage::verify_opened_file`] close the remaining window for the
     /// opens that matter.
     async fn check_symlinks(&self, full: &Path) -> Result<(), StorageError> {
-        // Strip the root prefix to iterate only the virtual path components.
-        // Fail CLOSED: an unexpected prefix means the path escaped the root
-        // somehow, which must be an error, never "treat as safe".
-        let rel = full.strip_prefix(&self.root).map_err(|_| {
-            StorageError::Unsupported("internal error: path escaped the storage root")
-        })?;
-        let mut probe = self.root.clone();
-        for component in rel.components() {
-            probe.push(component);
-            match tokio::fs::symlink_metadata(&probe).await {
-                Ok(m) if m.file_type().is_symlink() => {
-                    return Err(StorageError::Unsupported(
-                        "path must not traverse a symlink",
-                    ))
-                }
-                Ok(_) => {}
-                // Not-yet-existing component: fine (new upload target).
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(StorageError::Other(e)),
-            }
-        }
-        Ok(())
+        check_symlinks_under(&self.root, full).await
     }
 
     /// Open options that refuse to follow a symlink at the final path
@@ -362,6 +407,32 @@ impl FsStorage {
     }
 }
 
+fn check_symlinks_under<'a>(
+    root: &'a Path,
+    full: &'a Path,
+) -> impl std::future::Future<Output = Result<(), StorageError>> + 'a {
+    async move {
+        let rel = full.strip_prefix(root).map_err(|_| {
+            StorageError::Unsupported("internal error: path escaped the storage root")
+        })?;
+        let mut probe = root.to_path_buf();
+        for component in rel.components() {
+            probe.push(component);
+            match tokio::fs::symlink_metadata(&probe).await {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(StorageError::Unsupported(
+                        "path must not traverse a symlink",
+                    ))
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StorageError::Other(e)),
+            }
+        }
+        Ok(())
+    }
+}
+
 fn file_meta_at(rel: &str, meta: &std::fs::Metadata) -> FileMeta {
     let mtime = meta
         .modified()
@@ -426,11 +497,6 @@ impl StorageBackend for FsStorage {
     ) -> Result<Box<dyn UploadSink>, StorageError> {
         let full = self.resolve(path)?;
         self.check_symlinks(&full).await?;
-        if let Some(parent) = full.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| StorageError::Other(e))?;
-        }
 
         match mode {
             WriteMode::Create | WriteMode::Overwrite => {
@@ -440,6 +506,11 @@ impl StorageBackend for FsStorage {
                         .map_err(|e| StorageError::Other(e))?
                 {
                     return Err(StorageError::AlreadyExists(path.to_string()));
+                }
+                if let Some(parent) = full.parent() {
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .map_err(|e| StorageError::Other(e))?;
                 }
                 // Write to a temp file, rename on commit.
                 tokio::fs::create_dir_all(self.scratch_dir(&full))
@@ -456,24 +527,32 @@ impl StorageBackend for FsStorage {
                 self.verify_opened_file(&file, &tmp, &self.scratch_dir(&full))
                     .await?;
                 Ok(Box::new(FsSink {
-                    file,
+                    file: Some(file),
                     tmp: Some(tmp),
-                    target: full,
+                    root: self.root.clone(),
+                    target: full.clone(),
                     rel: path.to_string(),
                     mode,
                     written: 0,
                     shared: None,
                     target_guard: None,
+                    target_lock: self.lock_for(&full),
                     registry: self.sessions.clone(),
                 }))
             }
             WriteMode::Resume { offset } => {
+                if let Some(parent) = full.parent() {
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .map_err(|e| StorageError::Other(e))?;
+                }
                 // Concurrent `Resume` writers of the same target would both
                 // observe the same on-disk length and interleave their
                 // appends. Hold the per-target lock for the sink's whole
                 // lifetime so they take turns (the loser re-checks the
                 // length only after the winner's commit/rejection).
-                let target_guard = Some(self.lock_for(&full).lock_owned().await);
+                let target_lock = self.lock_for(&full);
+                let target_guard = Some(target_lock.clone().lock_owned().await);
                 let file = Self::open_nofollow()
                     .write(true)
                     .append(true)
@@ -495,14 +574,16 @@ impl StorageBackend for FsStorage {
                     ));
                 }
                 Ok(Box::new(FsSink {
-                    file,
+                    file: Some(file),
                     tmp: None,
+                    root: self.root.clone(),
                     target: full,
                     rel: path.to_string(),
                     mode,
                     written: offset,
                     shared: None,
                     target_guard,
+                    target_lock,
                     registry: self.sessions.clone(),
                 }))
             }
@@ -516,170 +597,147 @@ impl StorageBackend for FsStorage {
         owner: &str,
         mode: WriteMode,
     ) -> Result<Box<dyn UploadSink>, StorageError> {
+        if session.is_empty() || session.len() > MAX_SESSION_ID_LEN {
+            return Err(StorageError::Unsupported(
+                "session id must be 1..=128 bytes",
+            ));
+        }
         let full = self.resolve(path)?;
         self.check_symlinks(&full).await?;
-        if let Some(parent) = full.parent() {
-            tokio::fs::create_dir_all(parent)
+        let safe_session = encode_session_component(session);
+        let safe_owner = sanitize_owner_tag(owner);
+        let tmp = self.session_temp_path(&full, path, &safe_owner, &safe_session);
+        let blocks_path = blocks_path_for(&tmp);
+
+        // Serialize cold-start temp creation and SessionState lookup for this
+        // session temp, then release the guard before any body bytes are
+        // written so parallel chunks of the same session execute concurrently.
+        let (file, session_state) = {
+            let _tmp_guard = self.lock_for(&tmp).lock_owned().await;
+            let mut exists = tokio::fs::try_exists(&tmp)
                 .await
                 .map_err(|e| StorageError::Other(e))?;
-        }
-        // Both the session id and owner tag are embedded in the temp filename,
-        // so neither must inject path separators or `..`. Restrict to safe
-        // chars (alphanumeric, `-`, `_`).
-        let sanitize = |s: &str| -> String {
-            s.chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect()
-        };
-        let safe_session = sanitize(session);
-        // Embed the owner tag so that two authenticated users with the same
-        // file path and an identical (guessed/observed) session id cannot
-        // collide on the same temp file.  A short prefix of the owner hash
-        // is enough for discrimination without making filenames unwieldy.
-        let safe_owner = sanitize(&owner.chars().take(16).collect::<String>());
-        tokio::fs::create_dir_all(self.scratch_dir(&full))
-            .await
-            .map_err(|e| StorageError::Other(e))?;
-        let tmp = self.session_temp_path(&full, path, &safe_owner, &safe_session);
-
-        let exists = tokio::fs::try_exists(&tmp)
-            .await
-            .map_err(|e| StorageError::Other(e))?;
-        let file = if exists {
-            // Subsequent chunk / resume of an in-flight session: open the
-            // shared temp for positional (seek + write) access. `mode` is
-            // ignored; the already-received ranges are reloaded from the
-            // sidecar so the client can resume only the missing parts.
-            //
-            // The session temp name is deterministic, so a local attacker
-            // who can write into the scratch dir could plant a symlink at
-            // exactly this path; O_NOFOLLOW makes such an open fail instead
-            // of following the link outside the root.
-            let file = Self::open_nofollow()
-                .read(true)
-                .write(true)
-                .open(&tmp)
-                .await
-                .map_err(StorageError::Other)?;
-            self.verify_opened_file(&file, &tmp, &self.scratch_dir(&full))
-                .await?;
-            file
-        } else {
-            // First request for this session: create the shared temp.
-            match mode {
-                WriteMode::Create | WriteMode::Overwrite => {
-                    if mode == WriteMode::Create
-                        && tokio::fs::try_exists(&full)
+            let file = if exists {
+                let file = Self::open_nofollow()
+                    .read(true)
+                    .write(true)
+                    .open(&tmp)
+                    .await
+                    .map_err(StorageError::Other)?;
+                self.verify_opened_file(&file, &tmp, &self.scratch_dir(&full))
+                    .await?;
+                file
+            } else {
+                match mode {
+                    WriteMode::Create | WriteMode::Overwrite => {
+                        if mode == WriteMode::Create
+                            && tokio::fs::try_exists(&full)
+                                .await
+                                .map_err(|e| StorageError::Other(e))?
+                        {
+                            return Err(StorageError::AlreadyExists(path.to_string()));
+                        }
+                        // Serialize per-owner quota check + temp creation so
+                        // parallel cold starts cannot bypass MAX_SESSIONS_PER_DIR.
+                        let _owner_guard = self.owner_lock(&safe_owner).lock_owned().await;
+                        let live = self.count_owner_sessions(&safe_owner).await?;
+                        if live >= MAX_SESSIONS_PER_DIR {
+                            return Err(StorageError::TooManySessions);
+                        }
+                        if let Some(parent) = full.parent() {
+                            tokio::fs::create_dir_all(parent)
+                                .await
+                                .map_err(|e| StorageError::Other(e))?;
+                        }
+                        tokio::fs::create_dir_all(self.scratch_dir(&full))
                             .await
-                            .map_err(|e| StorageError::Other(e))?
-                    {
-                        return Err(StorageError::AlreadyExists(path.to_string()));
+                            .map_err(|e| StorageError::Other(e))?;
+                        match Self::open_nofollow()
+                            .read(true)
+                            .write(true)
+                            .create_new(true)
+                            .open(&tmp)
+                            .await
+                        {
+                            Ok(file) => {
+                                self.verify_opened_file(&file, &tmp, &self.scratch_dir(&full))
+                                    .await?;
+                                file
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                exists = true;
+                                let file = Self::open_nofollow()
+                                    .read(true)
+                                    .write(true)
+                                    .open(&tmp)
+                                    .await
+                                    .map_err(StorageError::Other)?;
+                                self.verify_opened_file(&file, &tmp, &self.scratch_dir(&full))
+                                    .await?;
+                                file
+                            }
+                            Err(e) => return Err(StorageError::Other(e)),
+                        }
                     }
-                    // Bound the number of live session temps this owner can
-                    // accumulate in the scratch directory: otherwise a
-                    // client could cycle arbitrary session ids and create an
-                    // unbounded number of `.libfw-sess-*` temps + `.blocks`
-                    // sidecars (disk/inode exhaustion until the — default
-                    // 24 h — sweeper collects them). Counting real files
-                    // means commit/abort/sweep each free capacity again.
-                    let live = count_live_sessions(&self.scratch_dir(&full), &safe_owner).await?;
-                    if live >= MAX_SESSIONS_PER_DIR {
-                        return Err(StorageError::TooManySessions);
+                    WriteMode::Resume { .. } => {
+                        return Err(StorageError::Unsupported(
+                            "session upload does not support contiguous resume; use the block probe",
+                        ))
                     }
-                    let file = Self::open_nofollow()
-                        .write(true)
-                        .create_new(true)
-                        .open(&tmp)
-                        .await
-                        .map_err(StorageError::Other)?;
-                    self.verify_opened_file(&file, &tmp, &self.scratch_dir(&full))
-                        .await?;
-                    file
                 }
-                // Resumable sessions are driven by the per-block probe (the
-                // client asks "what ranges do you have?" and sends only the
-                // gaps), not by a contiguous offset append, so a
-                // `WriteMode::Resume` request has no meaning here.
-                WriteMode::Resume { .. } => {
-                    return Err(StorageError::Unsupported(
-                        "session upload does not support contiguous resume; use the block probe".into(),
-                    ))
-                }
-            }
-        };
-        // Chunks of the same session share the temp and its sidecar. They no
-        // longer serialize: every request gets the *same* [`SessionState`]
-        // (found or created under the short per-target lock, which is released
-        // before the body is written), and that shared state — not a
-        // request-lifetime guard — keeps the received-range set coherent.
-        //
-        // Holding the per-target guard for the sink's whole lifetime (the
-        // previous behaviour) made every concurrent block of one file queue
-        // behind the others, so the client's in-flight window had no effect at
-        // all: measured on a 24 MB/s + 300 ms link, 8 concurrent 2 MiB blocks
-        // were delivered strictly one after another, 470 ms each.
-        let blocks_path = blocks_path_for(&tmp);
-        let session_state = {
-            // The per-target lock serializes *creation* of a session's state
-            // (two concurrent first requests must not each load the sidecar and
-            // then overwrite the other's entry). It is released before the body
-            // of this request is written, which is what keeps chunk writes
-            // parallel.
-            let _guard = self.lock_for(&tmp).lock_owned().await;
-            // Fast path: an existing entry, found without any await.
-            let existing = {
-                let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                map.get(&tmp).cloned()
             };
-            match existing {
-                Some(state) => state,
-                None => {
-                    // First request of this session: load whatever an earlier
-                    // (interrupted) attempt left behind.
-                    //
-                    // A freshly-created temp means nothing has been received
-                    // yet: a stale `.blocks` sidecar from an aborted attempt
-                    // must not make the probe report phantom ranges (the client
-                    // would then skip chunks and commit a zero-filled file).
-                    if !exists {
-                        let _ = tokio::fs::remove_file(&blocks_path).await;
+
+            // Chunks of the same session share the temp and its sidecar via
+            // one `SessionState`. A freshly-created temp (`!exists`) always
+            // replaces any stale in-memory entry and removes any leftover
+            // `.blocks` sidecar so probes never report phantom ranges.
+            let session_state = if !exists {
+                let _ = tokio::fs::remove_file(&blocks_path).await;
+                let state = Arc::new(SessionState {
+                    ranges: tokio::sync::Mutex::new(SessionRanges {
+                        blocks_path: Some(blocks_path),
+                        ranges: Vec::new(),
+                    }),
+                });
+                let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                map.insert(tmp.clone(), state.clone());
+                state
+            } else {
+                let existing = {
+                    let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    map.get(&tmp).cloned()
+                };
+                match existing {
+                    Some(state) => state,
+                    None => {
+                        let ranges = read_ranges(&blocks_path).await?;
+                        let state = Arc::new(SessionState {
+                            ranges: tokio::sync::Mutex::new(SessionRanges {
+                                blocks_path: Some(blocks_path),
+                                ranges,
+                            }),
+                        });
+                        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                        map.entry(tmp.clone())
+                            .or_insert_with(|| state.clone())
+                            .clone()
                     }
-                    let ranges = if exists {
-                        read_ranges(&blocks_path).await?
-                    } else {
-                        Vec::new()
-                    };
-                    let state = Arc::new(SessionState {
-                        ranges: tokio::sync::Mutex::new(SessionRanges {
-                            blocks_path: Some(blocks_path),
-                            ranges,
-                        }),
-                    });
-                    // Insert only if nobody won the race while we read the
-                    // sidecar (the per-target lock makes that impossible, but
-                    // re-checking keeps the invariant local and cheap).
-                    let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                    map.entry(tmp.clone())
-                        .or_insert_with(|| state.clone())
-                        .clone()
                 }
-            }
+            };
+            (file, session_state)
         };
+
         Ok(Box::new(FsSink {
-            file,
+            file: Some(file),
             tmp: Some(tmp),
-            target: full,
+            root: self.root.clone(),
+            target: full.clone(),
             rel: path.to_string(),
             mode,
             written: 0,
             shared: Some(session_state),
             target_guard: None,
+            target_lock: self.lock_for(&full),
             registry: self.sessions.clone(),
         }))
     }
@@ -706,12 +764,18 @@ impl StorageBackend for FsStorage {
             .await
             .map_err(|e| StorageError::Other(e))?
         {
+            let ft = match entry.file_type().await {
+                Ok(ft) => ft,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(StorageError::Other(e)),
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
             // Never expose in-flight uploads: a `.libfw-sess-*` temp, its
             // `.blocks` sidecar or a `.libfw-tmp-*` one-shot temp is internal
-            // bookkeeping, not a user file. Listing them made a directory view
-            // (and a recursive folder download) show phantom entries whose
-            // size changed as the upload progressed.
+            // bookkeeping, not a user file.
             if is_reserved_name(&name) {
                 continue;
             }
@@ -727,10 +791,11 @@ impl StorageBackend for FsStorage {
             } else {
                 format!("{path}/{name}")
             };
-            let meta = entry
-                .metadata()
-                .await
-                .map_err(|e| StorageError::Other(e))?;
+            let meta = match entry.metadata().await {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(StorageError::Other(e)),
+            };
             let mtime = meta
                 .modified()
                 .ok()
@@ -829,7 +894,9 @@ impl StorageBackend for FsStorage {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !name.starts_with(".libfw-sess-") {
+                let is_session = name.starts_with(".libfw-sess-");
+                let is_oneshot_tmp = name.starts_with(".libfw-tmp-");
+                if !is_session && !is_oneshot_tmp {
                     continue;
                 }
                 let modified = entry
@@ -841,15 +908,23 @@ impl StorageBackend for FsStorage {
                     .map(|d| UNIX_EPOCH + d)
                     .unwrap_or(UNIX_EPOCH);
                 if modified < deadline {
-                    // A sidecar is itself a `.libfw-sess-*` entry, so the walk
-                    // reaches it too: it goes with its temp, and an orphaned
-                    // one is still swept on its own pass. Only a temp counts,
-                    // keeping the result a number of sessions.
-                    let is_sidecar = name.ends_with(".blocks");
-                    let mut sidecar = entry.path().as_os_str().to_owned();
-                    sidecar.push(".blocks");
-                    let _ = tokio::fs::remove_file(PathBuf::from(sidecar)).await;
-                    if tokio::fs::remove_file(entry.path()).await.is_ok() && !is_sidecar {
+                    let entry_path = entry.path();
+                    if is_session {
+                        // A sidecar is itself a `.libfw-sess-*` entry, so the walk
+                        // reaches it too: it goes with its temp, and an orphaned
+                        // one is still swept on its own pass. Only a temp counts,
+                        // keeping the result a number of sessions.
+                        let is_sidecar =
+                            name.ends_with(".blocks") || name.ends_with(".blocks.tmp");
+                        let mut sidecar = entry_path.as_os_str().to_owned();
+                        sidecar.push(".blocks");
+                        let _ = tokio::fs::remove_file(PathBuf::from(sidecar)).await;
+                        if tokio::fs::remove_file(&entry_path).await.is_ok() && !is_sidecar {
+                            removed += 1;
+                            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                            map.remove(&entry_path);
+                        }
+                    } else if tokio::fs::remove_file(&entry_path).await.is_ok() {
                         removed += 1;
                     }
                 }
@@ -868,23 +943,46 @@ fn is_reserved_name(name: &str) -> bool {
     name.starts_with(".libfw-")
 }
 
-/// Cap on live session-upload temps one owner may hold in a scratch
-/// directory (see [`count_live_sessions`]).
+/// Maximum accepted length of a client-supplied `x-libfw-session` identifier.
+pub const MAX_SESSION_ID_LEN: usize = 128;
+
+/// Encode a session id into a filename-safe component without collisions.
 ///
-/// Generous for any real client — the SDK keeps at most a handful of
-/// concurrent uploads per server — while an attacker cycling session ids
-/// hits the wall after 64 temps instead of unbounded disk growth.
+/// Clean `[A-Za-z0-9_-]` ids pass through verbatim; ids containing other
+/// characters are mapped to a deterministic 128-bit hex hash so distinct
+/// punctuated ids never collide.
+fn encode_session_component(session: &str) -> String {
+    if session
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        session.to_string()
+    } else {
+        format!("h-{}-{}", path_tag(session), path_tag_salted(session))
+    }
+}
+
+/// Sanitize an owner tag prefix for embedding in a session temp filename.
+fn sanitize_owner_tag(owner: &str) -> String {
+    owner
+        .chars()
+        .take(16)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Cap on live session-upload temps one owner may hold across the storage
+/// backend.
 const MAX_SESSIONS_PER_DIR: usize = 64;
 
 /// Number of live session temps `owner` has in `dir` (sidecars excluded).
-///
-/// Both temp layouts — next-to-target (`.libfw-sess-{owner}-{session}-{name}`)
-/// and shared scratch dir (`.libfw-sess-{owner}-{session}-{tag}-{name}`) —
-/// share the `.libfw-sess-{owner}-` prefix, so a prefix scan finds them
-/// regardless of layout. Sidecars are named `{temp}.blocks` /
-/// `{temp}.blocks.tmp` and are excluded so the count is a number of
-/// *sessions*, matching [`MAX_SESSIONS_PER_DIR`].
-async fn count_live_sessions(dir: &Path, owner: &str) -> Result<usize, StorageError> {
+async fn count_live_sessions_in_dir(dir: &Path, owner: &str) -> Result<usize, StorageError> {
     let prefix = format!(".libfw-sess-{owner}-");
     let mut n = 0usize;
     let mut rd = match tokio::fs::read_dir(dir).await {
@@ -932,6 +1030,17 @@ fn unique_suffix() -> String {
 fn path_tag(rel: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in rel.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Secondary salted 64-bit FNV-1a tag paired with `path_tag` for 128-bit
+/// collision resistance on punctuated session ids.
+fn path_tag_salted(s: &str) -> String {
+    let mut hash: u64 = 0xaf63_dc4c_8601_ec8c;
+    for byte in s.as_bytes().iter().rev() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -1000,8 +1109,9 @@ fn is_cross_device(err: &std::io::Error) -> bool {
 
 /// Streaming write handle for the filesystem backend.
 pub struct FsSink {
-    file: tokio::fs::File,
+    file: Option<tokio::fs::File>,
     tmp: Option<PathBuf>,
+    root: PathBuf,
     target: PathBuf,
     /// The full virtual path (used for the committed `FileMeta`).
     rel: String,
@@ -1013,7 +1123,7 @@ pub struct FsSink {
     /// ordinary (non-session) sinks.
     ///
     /// Shared with every other request of the same session, so concurrent
-    /// chunk writes stay coherent WITHOUT serializing: each sink only takes
+    /// chunk writes stay coherent without serializing: each sink only takes
     /// the state's short lock to record its own range.
     shared: Option<Arc<SessionState>>,
     /// Per-target guard held for the sink's whole lifetime. `Some` only for
@@ -1021,14 +1131,28 @@ pub struct FsSink {
     /// target (they share one file whose length they must agree on). `None`
     /// for session sinks (see `shared`) and for plain Create/Overwrite sinks,
     /// which write to a unique temp and rename on commit.
-    ///
-    /// Never read: the field exists to keep the guard (and therefore the lock)
-    /// alive for the sink's lifetime, so it is released when the sink drops.
     #[allow(dead_code)]
     target_guard: Option<OwnedMutexGuard<()>>,
+    /// Per-target lock used at commit time to serialize `WriteMode::Create`
+    /// commits against concurrent writers targeting the same path.
+    target_lock: Arc<tokio::sync::Mutex<()>>,
     /// The storage's session registry, so a finishing sink can retire its
     /// entry (see [`FsSink::forget_session`]).
     registry: SessionRegistry,
+}
+
+impl Drop for FsSink {
+    fn drop(&mut self) {
+        // Best-effort cleanup of uncommitted one-shot (non-session) temp files
+        // when the handler future is dropped (e.g. client disconnect mid-body).
+        // Session temps (`self.shared.is_some()`) are kept for resume.
+        if self.shared.is_none() {
+            if let Some(tmp) = self.tmp.take() {
+                drop(self.file.take());
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
 }
 
 /// Merge `new` (a `[start, end)` half-open range) into a sorted, disjoint
@@ -1059,15 +1183,15 @@ fn merge_range(ranges: &mut Vec<ChunkRange>, new: ChunkRange) {
 impl UploadSink for FsSink {
     async fn write(&mut self, buf: &[u8]) -> Result<(), StorageError> {
         use tokio::io::AsyncWriteExt;
-        self.file
-            .write_all(buf)
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| StorageError::Other(std::io::Error::other("sink already closed")))?;
+        file.write_all(buf)
             .await
             .map_err(|e| StorageError::write_failed(self.written, e))?;
-        // `tokio::fs::File` buffers in user space, so a completed `write_all`
-        // does not yet mean the bytes reached the kernel — and `len()`, which
-        // the commit path uses to size the file, would under-report them.
-        self.file
-            .flush()
+        // Flush user-space buffers so `metadata().len()` reflects the written bytes.
+        file.flush()
             .await
             .map_err(|e| StorageError::write_failed(self.written, e))?;
         self.written += buf.len() as u64;
@@ -1076,39 +1200,23 @@ impl UploadSink for FsSink {
 
     async fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), StorageError> {
         use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-        self.file
-            .seek(SeekFrom::Start(offset))
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| StorageError::Other(std::io::Error::other("sink already closed")))?;
+        file.seek(SeekFrom::Start(offset))
             .await
             .map_err(|e| StorageError::write_failed(offset, e))?;
-        self.file
-            .write_all(buf)
+        file.write_all(buf)
             .await
             .map_err(|e| StorageError::write_failed(offset, e))?;
-        // Flush BEFORE publishing the range below.
-        //
-        // `tokio::fs::File::write_all` can complete with the bytes still in a
-        // user-space buffer, so a concurrent probe or commit that trusted the
-        // shared range set would see "range covered" while `metadata().len()`
-        // still reported a shorter file. That is exactly how a correct 8-way
-        // concurrent upload got rejected with "commit yields N bytes but the
-        // declared file size is M" (32 of 40 runs). The range is the promise
-        // that these bytes are on disk, so it may only be recorded once they
-        // are.
-        self.file
-            .flush()
+        // Flush before recording the range so concurrent probes and commits
+        // observe the full on-disk length whenever a range is reported covered.
+        file.flush()
             .await
             .map_err(|e| StorageError::write_failed(offset, e))?;
-        // Track the highest extent written (used by `len`-style bookkeeping;
-        // the real size for commit validation comes from file metadata).
+        // Track the highest extent written; commit validation reads file metadata.
         self.written = self.written.max(offset.saturating_add(buf.len() as u64));
-        // For a resumable session sink, record the received byte range in the
-        // shared session state (which also persists the sidecar) so a later
-        // probe / resume knows this part is already on disk and only missing
-        // gaps need to be re-sent.
-        //
-        // The lock covers only the merge + sidecar write, not this request's
-        // body: that is what lets concurrent blocks of one file proceed in
-        // parallel while still agreeing on one range list.
         if let Some(session) = &self.shared {
             session
                 .record(ChunkRange {
@@ -1122,61 +1230,98 @@ impl UploadSink for FsSink {
 
     async fn received_ranges(&mut self) -> Result<Vec<ChunkRange>, StorageError> {
         match &self.shared {
-            // Read from the *shared* state, not a per-sink snapshot: a probe
-            // must report every range received by any concurrent request.
             Some(session) => Ok(session.snapshot().await),
             None => Ok(Vec::new()),
         }
     }
 
     async fn len(&self) -> Result<u64, StorageError> {
-        self.file
-            .metadata()
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| StorageError::Other(std::io::Error::other("sink already closed")))?;
+        file.metadata()
             .await
             .map(|m| m.len())
             .map_err(|e| StorageError::Other(e))
     }
 
-    async fn commit(self: Box<Self>) -> Result<FileMeta, StorageError> {
+    async fn commit(mut self: Box<Self>) -> Result<FileMeta, StorageError> {
         use tokio::io::AsyncWriteExt;
-        let FsSink {
-            mut file,
-            tmp,
-            target,
-            rel,
-            mode,
-            shared,
-            registry,
-            ..
-        } = *self;
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| StorageError::Other(std::io::Error::other("sink already closed")))?;
+        let tmp = self.tmp.take();
+        let shared = self.shared.take();
+        let target = self.target.clone();
+        let rel = self.rel.clone();
+        let root = self.root.clone();
+        let mode = self.mode;
+        let registry = self.registry.clone();
+        let target_lock = self.target_lock.clone();
+
         file.flush().await.map_err(|e| StorageError::Other(e))?;
         file.sync_all().await.map_err(|e| StorageError::Other(e))?;
         drop(file);
+
         if let Some(tmp) = tmp {
-            // Create mode must never clobber a target that appeared while
-            // we were streaming (closes the check-then-rename TOCTOU for
-            // the common non-concurrent-writer case).
-            if matches!(mode, WriteMode::Create)
-                && tokio::fs::try_exists(&target)
-                    .await
-                    .map_err(|e| StorageError::Other(e))?
-            {
+            // Re-check symlinks at commit time before placing the target.
+            if let Err(err) = check_symlinks_under(&root, &target).await {
                 let _ = tokio::fs::remove_file(&tmp).await;
                 FsSink::forget_session(shared, &registry).await;
-                return Err(StorageError::AlreadyExists(rel));
+                return Err(err);
             }
-            move_into_place(&tmp, &target)
-                .await
-                .map_err(|e| StorageError::Other(e))?;
-            // Durability: fsync the parent directory so the rename itself
-            // survives a crash.
+            if matches!(mode, WriteMode::Create) {
+                let _create_guard = target_lock.lock().await;
+                if tokio::fs::try_exists(&target)
+                    .await
+                    .map_err(|e| StorageError::Other(e))?
+                {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    FsSink::forget_session(shared, &registry).await;
+                    return Err(StorageError::AlreadyExists(rel));
+                }
+                #[cfg(unix)]
+                {
+                    match tokio::fs::hard_link(&tmp, &target).await {
+                        Ok(()) => {
+                            let _ = tokio::fs::remove_file(&tmp).await;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let _ = tokio::fs::remove_file(&tmp).await;
+                            FsSink::forget_session(shared, &registry).await;
+                            return Err(StorageError::AlreadyExists(rel));
+                        }
+                        Err(e)
+                            if is_cross_device(&e)
+                                || e.kind() == std::io::ErrorKind::Unsupported
+                                || e.kind() == std::io::ErrorKind::PermissionDenied =>
+                        {
+                            move_into_place(&tmp, &target)
+                                .await
+                                .map_err(|e| StorageError::Other(e))?;
+                        }
+                        Err(e) => return Err(StorageError::Other(e)),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    move_into_place(&tmp, &target)
+                        .await
+                        .map_err(|e| StorageError::Other(e))?;
+                }
+            } else {
+                move_into_place(&tmp, &target)
+                    .await
+                    .map_err(|e| StorageError::Other(e))?;
+            }
+            // Durability: fsync the parent directory so the rename/link survives a crash.
             if let Some(parent) = target.parent() {
                 if let Ok(d) = tokio::fs::File::open(parent).await {
                     let _ = d.sync_all().await;
                 }
             }
-            // The temp is gone, so the session's bookkeeping is meaningless:
-            // dropping it also removes the sidecar.
             FsSink::forget_session(shared, &registry).await;
         }
         let meta = tokio::fs::metadata(&target)
@@ -1185,21 +1330,14 @@ impl UploadSink for FsSink {
         Ok(file_meta_at(&rel, &meta))
     }
 
-    async fn abort(self: Box<Self>) -> Result<(), StorageError> {
-        let FsSink {
-            file,
-            tmp,
-            shared,
-            registry,
-            ..
-        } = *self;
+    async fn abort(mut self: Box<Self>) -> Result<(), StorageError> {
+        let file = self.file.take();
+        let tmp = self.tmp.take();
+        let shared = self.shared.take();
+        let registry = self.registry.clone();
         drop(file);
         if let Some(tmp) = tmp {
             let _ = tokio::fs::remove_file(&tmp).await;
-            // An abort removes the shared temp, so the session cannot be
-            // resumed: drop its state and sidecar too. Leaving the entry in
-            // `FsStorage::sessions` would both leak memory and let a later
-            // request see ranges for a file that no longer exists.
             FsSink::forget_session(shared, &registry).await;
         }
         Ok(())
@@ -1207,16 +1345,11 @@ impl UploadSink for FsSink {
 }
 
 impl FsSink {
-    /// Drop a session's shared state (and its sidecar) after the temp is gone.
-    ///
-    /// The registry entry is removed only if no other request still holds the
-    /// state: an in-flight sibling sink must keep reporting the ranges it has
-    /// already recorded, and it will call this itself when it finishes. The
-    /// sidecar is deleted unconditionally (the temp it describes is gone), so a
-    /// stale `.blocks` can never make a later probe report phantom ranges.
+    /// Unconditionally retire a session's shared state and sidecar after its
+    /// temp file has been committed or aborted.
     async fn forget_session(state: Option<Arc<SessionState>>, registry: &SessionRegistry) {
         let Some(state) = state else { return };
-        if let Some(blocks) = state.blocks_path().await {
+        if let Some(blocks) = state.take_blocks_path().await {
             let _ = remove_blocks_sidecar(Some(&blocks)).await;
         }
         let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -1225,11 +1358,7 @@ impl FsSink {
             .find(|(_, v)| Arc::ptr_eq(v, &state))
             .map(|(k, _)| k.clone());
         if let Some(path) = path {
-            // 1 = the map's own reference; anything more means a live request,
-            // which will retire the entry itself when it finishes.
-            if Arc::strong_count(&state) <= 2 {
-                map.remove(&path);
-            }
+            map.remove(&path);
         }
     }
 }
@@ -1860,5 +1989,165 @@ mod tests {
         assert_eq!(removed, 3, "both trees are swept, sidecars excluded");
         assert!(!a.exists() && !b.exists() && !c.exists());
         assert!(keep.exists(), "committed user files are never swept");
+    }
+
+    #[tokio::test]
+    async fn concurrent_session_cold_start_does_not_fail_with_eexist() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FsStorage::new(dir.path()));
+
+        // Spawn 8 parallel first chunks for the same cold session.
+        let mut handles = Vec::new();
+        for i in 0u64..8 {
+            let st = storage.clone();
+            handles.push(tokio::spawn(async move {
+                let mut sink = st
+                    .write_stream_session("parallel.bin", "cold-s1", "owner-1", WriteMode::Overwrite)
+                    .await
+                    .expect("parallel cold start must not fail with EEXIST");
+                sink.write_at(i * 4, &[b'a' + (i as u8); 4]).await.unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        let sink = storage
+            .write_stream_session("parallel.bin", "cold-s1", "owner-1", WriteMode::Overwrite)
+            .await
+            .unwrap();
+        let meta = sink.commit().await.unwrap();
+        assert_eq!(meta.size, 32);
+        let data = std::fs::read(dir.path().join("parallel.bin")).unwrap();
+        assert_eq!(data, b"aaaabbbbccccddddeeeeffffgggghhhh");
+    }
+
+    #[tokio::test]
+    async fn dropping_oneshot_sink_cleans_up_tmp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = FsStorage::new(dir.path());
+        {
+            let mut sink = storage.write_stream("aborted.bin", WriteMode::Create).await.unwrap();
+            sink.write(b"partial-bytes").await.unwrap();
+            // Simulate client disconnect: future drops without commit() or abort().
+        }
+        let leftover: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "dropping uncommitted one-shot FsSink must remove .libfw-tmp-*, found: {leftover:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_sweeps_stale_oneshot_tmp_and_evicts_session_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = FsStorage::new(dir.path());
+
+        // 1. Orphaned `.libfw-tmp-*` (e.g. after process crash) is swept.
+        let stale_tmp = dir.path().join(".libfw-tmp-crashed.bin-123-0");
+        std::fs::write(&stale_tmp, b"orphan").unwrap();
+
+        // 2. Start a session, write a chunk, then sweep it.
+        let mut sink = storage
+            .write_stream_session("reuse.bin", "sess-reuse", "owner-r", WriteMode::Overwrite)
+            .await
+            .unwrap();
+        sink.write_at(0, b"1234").await.unwrap();
+        drop(sink);
+
+        let removed = storage
+            .cleanup_stale_sessions(std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(removed, 2, "sweeps both stale session temp and stale .libfw-tmp-*");
+        assert!(!stale_tmp.exists());
+
+        // Reusing the same session ID must start clean with NO phantom ranges.
+        let mut fresh = storage
+            .write_stream_session("reuse.bin", "sess-reuse", "owner-r", WriteMode::Overwrite)
+            .await
+            .unwrap();
+        assert!(
+            fresh.received_ranges().await.unwrap().is_empty(),
+            "reused session after sweep must not report stale phantom ranges"
+        );
+        fresh.abort().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_quota_is_enforced_globally_across_subdirectories() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = FsStorage::new(dir.path());
+
+        let mut sinks = Vec::new();
+        for i in 0..MAX_SESSIONS_PER_DIR {
+            let path = format!("sub{i}/f.txt");
+            let sink = storage
+                .write_stream_session(&path, &format!("s{i}"), "owner-g", WriteMode::Overwrite)
+                .await
+                .unwrap();
+            sinks.push(sink);
+        }
+        let overflow = storage
+            .write_stream_session("sub-extra/f.txt", "overflow", "owner-g", WriteMode::Overwrite)
+            .await;
+        assert!(
+            matches!(overflow, Err(StorageError::TooManySessions)),
+            "quota must apply globally across subdirectories"
+        );
+        // Deferred create_dir_all: rejected overflow must not create `sub-extra/`.
+        assert!(!dir.path().join("sub-extra").exists());
+
+        for s in sinks {
+            s.abort().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn session_id_length_limit_and_punctuated_ids_no_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = FsStorage::new(dir.path());
+
+        let too_long = "a".repeat(MAX_SESSION_ID_LEN + 1);
+        let res = storage
+            .write_stream_session("f.txt", &too_long, "owner-x", WriteMode::Overwrite)
+            .await;
+        assert!(matches!(res, Err(StorageError::Unsupported(_))));
+
+        // Distinct punctuated IDs must not collide on the same temp file.
+        let mut s1 = storage
+            .write_stream_session("f.txt", "a:b", "owner-x", WriteMode::Overwrite)
+            .await
+            .unwrap();
+        let mut s2 = storage
+            .write_stream_session("f.txt", "a.b", "owner-x", WriteMode::Overwrite)
+            .await
+            .unwrap();
+        s1.write_at(0, b"1111").await.unwrap();
+        assert!(
+            s2.received_ranges().await.unwrap().is_empty(),
+            "punctuated session ids 'a:b' and 'a.b' must not collide"
+        );
+        s1.abort().await.unwrap();
+        s2.abort().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_dir_skips_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let storage = FsStorage::new(dir.path());
+        std::fs::write(dir.path().join("ok.txt"), b"ok").unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
+        symlink(outside.path().join("secret.txt"), dir.path().join("link.txt")).unwrap();
+
+        let entries = storage.list_dir("").await.unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(names, vec!["ok.txt"]);
     }
 }

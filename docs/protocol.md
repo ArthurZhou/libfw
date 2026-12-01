@@ -7,7 +7,8 @@ and no custom framing beyond chunk boundaries.
 - Version: `libfw/1` (`x-libfw-protocol`)
 - Base content type: `application/octet-stream`
 - Paths in URLs are **canonical relative paths** (`dir/sub/file.txt`);
-  leading `/`, `..`, `.` segments and NUL bytes are rejected.
+  leading `/`, `..`, `.` segments, backslashes (`\`), Windows drive prefixes
+  (e.g. `C:`), and NUL bytes are rejected.
 - Paths may be *shadow paths* when the server installs a `PathCodec`; see
   [server integration](./server-integration.md#path-translation-shadow-paths).
 
@@ -22,9 +23,10 @@ and no custom framing beyond chunk boundaries.
 | `GET` | `/dir/{*path}` | directory listing (JSON) |
 | `GET` | `/capabilities` | capability advertisement (**public**) |
 
-All routes except `/capabilities` require
-`Authorization: Bearer <token>`. A malformed or missing header is `401`, a
-policy denial is `403`.
+All routes except `/capabilities` require `Authorization: Bearer <token>`
+(scheme matching is case-insensitive; empty tokens are rejected). Missing,
+malformed, invalid, or expired tokens return `401 Unauthorized` with
+`WWW-Authenticate: Bearer`; policy denials return `403 Forbidden`.
 
 Every route passes through the protocol-version middleware: if the request
 carries `x-libfw-protocol` with an incompatible value, the server answers
@@ -39,18 +41,22 @@ header are accepted (plain `curl` / scripts).
 | `x-libfw-protocol` | → | `libfw/1` version handshake |
 | `Range` | → | `bytes=start-end` or `bytes=-suffix` |
 | `If-Range` | → | ETag; if it does not match, the server ignores `Range` and sends `200` + full body |
-| `If-None-Match` | → | ETag; on match the server answers `304` |
-| `Accept-Encoding` | → | `zrip` to request compressed downloads |
+| `If-None-Match` | → | ETag; on match the server answers `304` with `ETag` and `Vary` |
+| `x-libfw-accept-compress` | → | `zrip` to request compressed downloads (used by browser clients because Fetch forbids `Accept-Encoding`) |
+| `Accept-Encoding` | → | fallback for download compression (`zrip` with `q > 0`) when `x-libfw-accept-compress` is absent |
 | `x-libfw-compress` | ↔ | `zrip` / `identity`; on a download response it reports the format actually used |
 | `x-libfw-compress-level` | ↔ | requested zrip level; the response echoes the level actually used |
 | `x-libfw-file-meta` | → | base64(JSON `FileMeta`) for uploads |
 | `x-libfw-offset` | → | absolute byte offset of this upload chunk |
-| `x-libfw-session` | → | per-file upload session id |
+| `x-libfw-session` | → | per-file upload session id (max 128 chars; longer values return `400`) |
 | `x-libfw-session-status` | → | `1` turns the request into a resume probe (no body is written) |
 | `x-libfw-final` | → | `1` marks the commit request |
 | `ETag` | ← | opaque version id (derived from size + mtime) |
 | `Content-Range` | ← | `bytes start-end/total` on `206`, `bytes */total` on `416` |
 | `Accept-Ranges` | ← | always `bytes` |
+| `Vary` | ← | `Accept-Encoding, x-libfw-accept-compress` (plus `x-libfw-compress-level` when negotiated) |
+| `Cache-Control` | ← | `no-transform` on compressed download responses |
+| `WWW-Authenticate` | ← | `Bearer` on `401 Unauthorized` responses |
 
 ### `FileMeta` (in `x-libfw-file-meta`)
 
@@ -87,7 +93,8 @@ x-libfw-compress: identity
 
 When compression is negotiated, the body is a stream of zrip (zstd) frames
 and `Content-Length` is omitted (the compressed size is not known in
-advance); the response reports `x-libfw-compress: zrip` and the level used.
+advance); the response reports `x-libfw-compress: zrip`, the level used,
+`Cache-Control: no-transform`, and `Vary`.
 
 ### Range download
 
@@ -95,7 +102,7 @@ advance); the response reports `x-libfw-compress: zrip` and the level used.
 GET /file/docs/plan.pdf HTTP/1.1
 Range: bytes=0-262143
 If-Range: "1048576-1710000000"
-Accept-Encoding: zrip
+x-libfw-accept-compress: zrip
 x-libfw-compress-level: 1
 ```
 
@@ -105,18 +112,24 @@ Content-Range: bytes 0-262143/1048576
 ETag: "1048576-1710000000"
 x-libfw-compress: zrip
 x-libfw-compress-level: 1
+Cache-Control: no-transform
+Vary: Accept-Encoding, x-libfw-accept-compress, x-libfw-compress-level
 ```
 
 Rules:
 
 - `Range` is applied to the **uncompressed** file offsets; compression wraps
   each requested range independently.
+- Compression negotiation checks `x-libfw-accept-compress` first and falls back
+  to `Accept-Encoding` (matching explicit `zrip` with `q > 0`). Browser clients
+  use `x-libfw-accept-compress: zrip` because the Fetch API forbids setting
+  `Accept-Encoding`.
 - `If-Range` that does not match the current ETag → the server ignores the
   range and returns the full body with `200`.
 - Unsatisfiable ranges (start ≥ size, `bytes=-0`) → `416` with
   `Content-Range: bytes */<total>` and no body. An unsatisfiable range means
   the client's resume offset is stale: restart from byte 0.
-- `If-None-Match` matching → `304` with no body.
+- `If-None-Match` matching → `304` with `ETag`, `Vary`, and no body.
 - A directory answers `404` on `HEAD`/`GET`; use the listing route for
   directories.
 
@@ -237,10 +250,11 @@ other.
 
 ### Session ids
 
-`x-libfw-session` should be stable for **one file version** so a reloaded
-page can find the same session again. Both clients use the file's ETag
-(size + mtime) with quotes stripped, e.g. `67108864-1710000000`. A file
-edited between attempts gets a new id and starts a fresh session.
+`x-libfw-session` must be at most 128 characters (longer values return `400`)
+and should be stable for **one file version** so a reloaded page can find the
+same session again. Both clients use the file's ETag (size + mtime) with
+quotes stripped, e.g. `67108864-1710000000`. A file edited between attempts
+gets a new id and starts a fresh session.
 
 ## Directory listing
 
@@ -300,6 +314,9 @@ Notes:
   `ZripLevels::clamp_level` do).
 - **Served without authentication**, so the payload must never contain
   tenant or user data.
+
+See [docs/tuning.md](./tuning.md) for how clients negotiate against these
+ranges.
 
 ## Status codes
 
@@ -374,3 +391,8 @@ curl -sS -X POST "$BASE/file/dir/b.txt" \
 - **Compression is per body.** Requests and responses are compressed
   independently; zrip frames are ~64 KiB, so memory stays constant
   regardless of file size.
+- **CORS (cross-origin browser clients).** Allow request headers
+  `Authorization`, `Range`, `If-Range`, `If-None-Match`, and `x-libfw-*`
+  (including `x-libfw-accept-compress`), and expose response headers `ETag`,
+  `Content-Range`, `Content-Length`, `Accept-Ranges`, `x-libfw-compress`, and
+  `x-libfw-compress-level`.

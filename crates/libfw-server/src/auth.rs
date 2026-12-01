@@ -42,14 +42,27 @@ impl From<AuthError> for AuthRejection {
 
 impl IntoResponse for AuthRejection {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            AuthRejection::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg),
+        match self {
+            AuthRejection::Unauthorized(msg) => {
+                let mut resp = (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+                resp.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    header::HeaderValue::from_static("Bearer"),
+                );
+                resp
+            }
             AuthRejection::Forbidden { path, action } => (
                 StatusCode::FORBIDDEN,
-                format!("permission denied: {action} on `{path}`"),
-            ),
-        };
-        (status, Json(serde_json::json!({ "error": message }))).into_response()
+                Json(serde_json::json!({
+                    "error": format!("permission denied: {action} on `{path}`")
+                })),
+            )
+                .into_response(),
+        }
     }
 }
 
@@ -74,10 +87,16 @@ where
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| AuthRejection::Unauthorized("missing bearer token".into()))?;
-        let token = header_value
-            .strip_prefix("Bearer ")
-            .ok_or_else(|| AuthRejection::Unauthorized("malformed authorization header".into()))?
-            .trim();
+        let mut parts_iter = header_value
+            .trim()
+            .splitn(2, |c: char| c.is_ascii_whitespace());
+        let scheme = parts_iter.next().unwrap_or("");
+        let token = parts_iter.next().unwrap_or("").trim();
+        if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
+            return Err(AuthRejection::Unauthorized(
+                "malformed authorization header".into(),
+            ));
+        }
         let claims = state
             .verifier
             .verify(token)

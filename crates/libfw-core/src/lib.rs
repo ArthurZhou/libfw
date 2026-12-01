@@ -4,8 +4,8 @@
 //! `libfw-core` is the foundation crate consumed by both
 //! [`libfw-server`](https://docs.rs/libfw-server) (server routing /
 //! middleware) and [`libfw-client`](https://docs.rs/libfw-client) (WASM
-//! engine + JS SDK). It contains no I/O of its own: it defines the
-//! *contracts*.
+//! engine, JS SDK, and native Rust client). It contains no I/O of its own:
+//! it defines the *contracts*.
 //!
 //! # Highlights
 //!

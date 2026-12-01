@@ -213,10 +213,17 @@ async fn run_async(opts: Options) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Prints one progress line per file, throttled to whole percent steps.
-#[derive(Default)]
+/// Prints progress updates throttled to whole percent steps.
 struct Progress {
     last_pct: AtomicU64,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            last_pct: AtomicU64::new(u64::MAX),
+        }
+    }
 }
 
 impl Progress {
@@ -226,21 +233,25 @@ impl Progress {
         }
         match event {
             NativeEvent::FileStart { path, size } => {
-                println!("→ {path} ({size} bytes)");
+                println!("\r→ {path} ({size} bytes)               ");
             }
             NativeEvent::Progress { done, total } => {
-                let pct = if total == 0 { 100 } else { done * 100 / total };
+                let pct = if total == 0 {
+                    100
+                } else {
+                    (done.min(total) * 100 / total).min(100)
+                };
                 if self.last_pct.swap(pct, Ordering::Relaxed) != pct {
-                    print!("\r  {pct:>3}% of {total} bytes");
+                    print!("\r  {pct:>3}% ({done}/{total} bytes)");
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
             }
-            NativeEvent::FileDone { bytes, .. } => {
-                println!("\r✔ done ({bytes} bytes this run)               ");
+            NativeEvent::FileDone { path, bytes } => {
+                println!("\r✔ {path} ({bytes} bytes this run)               ");
             }
             NativeEvent::Tuning(event) => {
                 println!(
-                    "  tune: {:?} concurrency={} chunk={} mbps={:.1} rtt={:.0}ms",
+                    "\r  tune: {:?} concurrency={} chunk={} mbps={:.1} rtt={:.0}ms",
                     event.phase,
                     event.params.concurrency,
                     event.params.chunk_size,

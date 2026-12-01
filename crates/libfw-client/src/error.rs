@@ -36,16 +36,67 @@ pub enum LibfwError {
 }
 
 impl LibfwError {
-    /// Convert into a JS `Error`-compatible `JsValue`.
+    /// Machine-readable error category matching `LibfwErrorCode` in the JS SDK.
+    pub fn code(&self) -> &'static str {
+        match self {
+            LibfwError::Http { .. } => "http",
+            LibfwError::Network(_) => "network",
+            LibfwError::Decompress(_) => "decompress",
+            LibfwError::Compress(_) => "compress",
+            LibfwError::Protocol(_) => "protocol",
+            LibfwError::Js(_) => "wasm",
+            LibfwError::Cancelled => "cancelled",
+            LibfwError::Storage(_) => "storage",
+        }
+    }
+
+    /// HTTP status code when this is a [`LibfwError::Http`] error.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            LibfwError::Http { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// Whether this error is transient and safe to retry with backoff.
+    ///
+    /// Retries network failures and transient HTTP status codes
+    /// (`408`, `429`, `500`, `502`, `503`, `504`). Fatal `4xx` errors
+    /// (`400`, `401`, `403`, `404`, `413`, `416`, `426`), codec errors,
+    /// storage errors, and user cancellation are never retried.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            LibfwError::Network(_) => true,
+            LibfwError::Http { status, .. } => {
+                matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+            }
+            _ => false,
+        }
+    }
+
+    /// Convert into a JS `Error`-compatible `JsValue` carrying `isLibfwError`,
+    /// `code`, and (for HTTP errors) `status`.
     pub fn to_js(&self) -> JsValue {
         let msg = self.to_string();
         let err = js_sys::Error::new(&msg);
-        // Tag it so the JS SDK can distinguish `LibfwError`s.
+        // Tag it so the JS SDK can distinguish `LibfwError`s and preserve code/status.
         let _ = js_sys::Reflect::set(
             &err,
             &JsValue::from_str("isLibfwError"),
             &JsValue::TRUE,
         );
+        let _ = js_sys::Reflect::set(
+            &err,
+            &JsValue::from_str("code"),
+            &JsValue::from_str(self.code()),
+        );
+        if let Some(status) = self.status() {
+            let _ = js_sys::Reflect::set(
+                &err,
+                &JsValue::from_str("status"),
+                &JsValue::from_f64(status as f64),
+            );
+        }
         err.into()
     }
 }
@@ -92,6 +143,25 @@ mod tests {
             "http 404 for `/f`"
         );
         assert_eq!(LibfwError::Cancelled.to_string(), "transfer cancelled");
+    }
+
+    #[test]
+    fn retry_classification_and_codes() {
+        assert!(LibfwError::Network("reset".into()).is_retryable());
+        for s in [408, 429, 500, 502, 503, 504] {
+            let e = LibfwError::Http { status: s, url: "/x".into() };
+            assert!(e.is_retryable(), "HTTP {s} should be retryable");
+            assert_eq!(e.code(), "http");
+            assert_eq!(e.status(), Some(s));
+        }
+        for s in [400, 401, 403, 404, 413, 416, 426] {
+            let e = LibfwError::Http { status: s, url: "/x".into() };
+            assert!(!e.is_retryable(), "HTTP {s} must not be retryable");
+        }
+        assert!(!LibfwError::Cancelled.is_retryable());
+        assert!(!LibfwError::Decompress("bad".into()).is_retryable());
+        assert_eq!(LibfwError::Cancelled.code(), "cancelled");
+        assert_eq!(LibfwError::Cancelled.status(), None);
     }
 
     #[test]

@@ -66,14 +66,63 @@ pub fn total_bytes(files: &[FileEntry]) -> u64 {
 /// The next chunk boundaries `[offset, end)` for `file` at `chunk_size`,
 /// starting at `from` (a resume offset).
 pub fn chunk_bounds(file: &FileEntry, chunk_size: u64, from: u64) -> Vec<(u64, u64)> {
+    let chunk_size = chunk_size.max(1);
     let mut bounds = Vec::new();
     let mut offset = from.min(file.size);
     while offset < file.size {
-        let end = (offset + chunk_size).min(file.size);
+        let end = offset.saturating_add(chunk_size).min(file.size);
         bounds.push((offset, end));
         offset = end;
     }
     bounds
+}
+
+/// Check whether `received` byte ranges completely cover `[0, size)` without
+/// allocating a per-chunk vector.
+pub(crate) fn is_fully_covered(size: u64, received: &[(u64, u64)]) -> bool {
+    if size == 0 {
+        return true;
+    }
+    if received.is_empty() {
+        return false;
+    }
+    // Fast path when ranges are already sorted by start offset (standard server output).
+    let mut covered = 0u64;
+    let mut sorted = true;
+    let mut prev_start = 0u64;
+    for &(s, e) in received {
+        if s < prev_start {
+            sorted = false;
+            break;
+        }
+        prev_start = s;
+        if e <= s {
+            continue;
+        }
+        if s <= covered {
+            covered = covered.max(e);
+            if covered >= size {
+                return true;
+            }
+        }
+    }
+    if sorted {
+        return covered >= size;
+    }
+    // Fallback for unsorted ranges.
+    let mut ranges: Vec<(u64, u64)> = received.iter().copied().filter(|&(s, e)| e > s).collect();
+    ranges.sort_unstable_by_key(|&(s, _)| s);
+    let mut covered = 0u64;
+    for (s, e) in ranges {
+        if s > covered {
+            return false;
+        }
+        covered = covered.max(e);
+        if covered >= size {
+            return true;
+        }
+    }
+    covered >= size
 }
 
 #[cfg(test)]
@@ -95,6 +144,18 @@ mod tests {
 
         let done = chunk_bounds(&f, 4, 10);
         assert!(done.is_empty());
+
+        // chunk_size == 0 must not infinite-loop.
+        assert_eq!(chunk_bounds(&f, 0, 8), vec![(8, 9), (9, 10)]);
+    }
+
+    #[test]
+    fn is_fully_covered_handles_sorted_unsorted_and_gaps() {
+        assert!(is_fully_covered(0, &[]));
+        assert!(!is_fully_covered(10, &[]));
+        assert!(is_fully_covered(10, &[(0, 4), (4, 10)]));
+        assert!(is_fully_covered(10, &[(5, 10), (0, 6)]));
+        assert!(!is_fully_covered(10, &[(0, 4), (5, 10)]));
     }
 
     #[test]

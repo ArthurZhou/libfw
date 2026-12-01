@@ -19,7 +19,7 @@
  */
 
 import init, { LibfwClient as WasmEngine } from './pkg/libfw_client.js';
-import { createZip } from './zip.js';
+import { createZip, crc32Final, crc32Update } from './zip.js';
 
 /** Database / store names used by the IndexedDB resume-state layer. */
 const IDB_NAME = 'libfw';
@@ -39,11 +39,15 @@ export class LibfwError extends Error {
   /**
    * @param {string} message human-readable description
    * @param {string} [code] machine-readable category
+   * @param {number} [status] optional HTTP status code
    */
-  constructor(message, code = 'unknown') {
+  constructor(message, code = 'unknown', status = undefined) {
     super(message);
     this.name = 'LibfwError';
     this.code = code;
+    if (status !== undefined) {
+      this.status = status;
+    }
   }
 }
 
@@ -51,7 +55,9 @@ export class LibfwError extends Error {
 function toLibfwError(err) {
   if (err instanceof LibfwError) return err;
   if (err && typeof err === 'object' && err.isLibfwError) {
-    return new LibfwError(String(err.message || err), 'wasm');
+    const code = typeof err.code === 'string' && err.code ? err.code : 'wasm';
+    const status = typeof err.status === 'number' ? err.status : undefined;
+    return new LibfwError(String(err.message || err), code, status);
   }
   if (err && typeof err === 'object' && err.message) {
     return new LibfwError(String(err.message), err.name === 'AbortError' ? 'abort' : 'unknown');
@@ -61,20 +67,44 @@ function toLibfwError(err) {
 
 /**
  * IndexedDB-backed resume state (per virtual path).
+ * Caches a single `IDBDatabase` connection promise to avoid leaking handles.
  */
 const Idb = {
+  /** @type {Promise<IDBDatabase>|null} */
+  _dbPromise: null,
+
   /** @returns {Promise<IDBDatabase>} */
   open() {
-    return new Promise((resolve, reject) => {
-      const req = indexedDB.open(IDB_NAME, 1);
-      req.onupgradeneeded = () => {
-        if (!req.result.objectStoreNames.contains(IDB_STORE)) {
-          req.result.createObjectStore(IDB_STORE);
+    if (!this._dbPromise) {
+      this._dbPromise = new Promise((resolve, reject) => {
+        if (typeof indexedDB === 'undefined') {
+          reject(new LibfwError('indexedDB is unavailable', 'idb'));
+          return;
         }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(new LibfwError(`indexeddb open: ${req.error}`, 'idb'));
-    });
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          if (!req.result.objectStoreNames.contains(IDB_STORE)) {
+            req.result.createObjectStore(IDB_STORE);
+          }
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onversionchange = () => {
+            db.close();
+            this._dbPromise = null;
+          };
+          db.onclose = () => {
+            this._dbPromise = null;
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          this._dbPromise = null;
+          reject(new LibfwError(`indexeddb open: ${req.error}`, 'idb'));
+        };
+      });
+    }
+    return this._dbPromise;
   },
 
   /**
@@ -90,25 +120,32 @@ const Idb = {
         req.onsuccess = () => resolve(req.result ?? null);
         req.onerror = () => reject(new LibfwError(`idb get: ${req.error}`, 'idb'));
       });
-    } catch (err) {
-      if (err instanceof LibfwError) return null; // resume is best-effort
-      throw err;
+    } catch {
+      return null; // resume is best-effort
     }
   },
 
   /**
+   * Persist resume state (best-effort: IndexedDB failures in private browsing
+   * or quota-exhausted origins are logged and never fail a transfer).
    * @param {string} path virtual file path
    * @param {object} state `{ etag, offset, size }`
    * @returns {Promise<void>}
    */
   async saveState(path, state) {
-    const db = await Idb.open();
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      tx.objectStore(IDB_STORE).put(state, path);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(new LibfwError(`idb put: ${tx.error}`, 'idb'));
-    });
+    try {
+      const db = await Idb.open();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put(state, path);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(new LibfwError(`idb put: ${tx.error}`, 'idb'));
+      });
+    } catch (err) {
+      if (typeof console !== 'undefined') {
+        console.debug(`[libfw] resume state not saved (${path}): ${err?.message ?? err}`);
+      }
+    }
   },
 
   /**
@@ -139,17 +176,25 @@ const Idb = {
   },
 
   /**
-   * Wipe the whole resume store.
-   * @returns {Promise<void>}
+   * Wipe the whole resume store and return the number of deleted records.
+   * @returns {Promise<number>}
    */
   async clear() {
     const db = await Idb.open();
+    const count = await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).count();
+      req.onsuccess = () => resolve(Number(req.result) || 0);
+      req.onerror = () => reject(new LibfwError(`idb count: ${req.error}`, 'idb'));
+    });
+    if (count === 0) return 0;
     await new Promise((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, 'readwrite');
       tx.objectStore(IDB_STORE).clear();
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(new LibfwError(`idb clear: ${tx.error}`, 'idb'));
     });
+    return count;
   },
 };
 
@@ -191,16 +236,11 @@ export class LibfwClient {
    *        (same-origin when empty). The engine drives all control commands
    *        and data transfer over plain HTTP (parallel `Range` downloads,
    *        tus-style chunked uploads) — no WebSocket is used.
-   * @param {number} [options.concurrency=4] global cap on concurrent
-   *        in-flight HTTP transfers (files and per-file chunk/range windows
-   *        combined). Every chunk upload and range download takes a shared
-   *        permit, so this is what actually bounds the engine's network
-   *        parallelism — set it to your server/browser connection budget
-   *        (e.g. 1 = strictly one transfer at a time).
-   * @param {number} [options.uploadWindow=8] per-file scheduling window for a
-   *        single file's upload: keeps that file's read/compress pipeline
-   *        full on high-latency links, but the TOTAL in-flight requests never
-   *        exceed `concurrency`
+   * @param {number} [options.concurrency=4] maximum number of files
+   *        transferred concurrently. The global in-flight HTTP request budget
+   *        is `concurrency × max(uploadWindow, downloadWindow)`.
+   * @param {number} [options.uploadWindow=8] in-flight chunk window for a
+   *        single file's upload, keeping high-latency links saturated.
    * @param {number} [options.downloadWindow=4] in-flight byte-range window
    *        for a single file's download. Large files are fetched as
    *        `downloadWindow` concurrent `Range` GETs (tus-style parallel
@@ -317,8 +357,12 @@ export class LibfwClient {
     };
     /** @type {WasmEngine|null} */
     this._engine = null;
-    /** @type {Promise<void>|null} */
-    this._initPromise = null;
+    /** @type {Promise<WasmEngine>|null} */
+    this._readyPromise = null;
+    /** Whether a transfer is currently active on this client instance. */
+    this._activeTransfer = false;
+    /** Paths whose download ETag in IDB is verified for the active run. */
+    this._verifiedDownloadEtags = new Set();
     /** @type {FileSystemDirectoryHandle|null} selected download directory */
     this._dirHandle = null;
     /** @type {Map<string, FileSystemFileHandle>} path → file handle */
@@ -331,7 +375,7 @@ export class LibfwClient {
     this._uploadPlan = [];
     /**
      * Active browser-download fallback state, or `null`.
-     * @type {{isFolder:boolean, buffers:Map<string,Uint8Array[]>, order:string[], sizes:Map<string,number>, total:number, buffered:number}|null}
+     * @type {{isFolder:boolean, buffers:Map<string,{chunks:Uint8Array[],len:number,crc:number}>, order:string[], sizes:Map<string,number>, total:number, buffered:number}|null}
      */
     this._fallback = null;
     /** Leaf-name override for the current single-file download, or `null`. */
@@ -341,46 +385,64 @@ export class LibfwClient {
   // ------------------------------------------------------------------ setup
 
   /**
-   * Lazily initialise the WASM engine (idempotent).
+   * Lazily initialise the WASM engine (idempotent, concurrent-safe).
    * @returns {Promise<WasmEngine>}
    * @private
    */
-  async _ready() {
-    if (this._engine) return this._engine;
-    if (!this._initPromise) {
-      // Always pass the .wasm location explicitly so the generated glue's
-      // ESM-only `import.meta.url` fallback is never exercised — that
-      // fallback throws when the SDK is bundled for a classic <script>/UMD
-      // context. See _wasmUrl() for how the URL is resolved. The
-      // `{ module_or_path }` object form is the glue's supported API.
-      this._initPromise = init({ module_or_path: this._wasmUrl() }).catch((err) => {
-        this._initPromise = null;
-        throw toLibfwError(err);
-      });
+  _ready() {
+    if (this._engine) return Promise.resolve(this._engine);
+    if (!this._readyPromise) {
+      this._readyPromise = init({ module_or_path: this._wasmUrl() })
+        .then(() => {
+          const engine = new WasmEngine({
+            concurrency: this._options.concurrency,
+            uploadWindow: this._options.uploadWindow,
+            downloadWindow: this._options.downloadWindow,
+            compress: this._options.compress,
+            compressLevel: this._options.compressLevel,
+            chunkSize: this._options.chunkSize,
+            maxRetries: this._options.maxRetries,
+            baseRetryDelayMs: this._options.baseRetryDelayMs,
+            maxRetryDelayMs: this._options.maxRetryDelayMs,
+            timeoutMs: this._options.timeoutMs,
+            autoTune: this._options.autoTune,
+            tuneTtlMs: this._options.tuneTtlMs,
+          });
+          engine.set_callbacks(this._makeCallbacks());
+          engine.set_tune_callback((phase, params, stats) => {
+            this._emit({ type: 'tuning', phase, params, stats });
+          });
+          this._engine = engine;
+          return engine;
+        })
+        .catch((err) => {
+          this._readyPromise = null;
+          throw toLibfwError(err);
+        });
     }
-    await this._initPromise;
-    const engine = new WasmEngine({
-      concurrency: this._options.concurrency,
-      uploadWindow: this._options.uploadWindow,
-      downloadWindow: this._options.downloadWindow,
-      compress: this._options.compress,
-      compressLevel: this._options.compressLevel,
-      chunkSize: this._options.chunkSize,
-      maxRetries: this._options.maxRetries,
-      baseRetryDelayMs: this._options.baseRetryDelayMs,
-      maxRetryDelayMs: this._options.maxRetryDelayMs,
-      timeoutMs: this._options.timeoutMs,
-      autoTune: this._options.autoTune,
-      tuneTtlMs: this._options.tuneTtlMs,
-    });
-    engine.set_callbacks(this._makeCallbacks());
-    // Forward tuning state changes (phase transitions, window evaluations)
-    // to the SDK consumer as `{ type: 'tuning', phase, params, stats }`.
-    engine.set_tune_callback((phase, params, stats) => {
-      this._emit({ type: 'tuning', phase, params, stats });
-    });
-    this._engine = engine;
-    return engine;
+    return this._readyPromise;
+  }
+
+  /**
+   * Guard against concurrent transfers on the same `LibfwClient` instance.
+   * @template T
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   * @private
+   */
+  async _withTransferLock(fn) {
+    if (this._activeTransfer) {
+      throw new LibfwError(
+        'another transfer is already in progress on this LibfwClient instance',
+        'protocol'
+      );
+    }
+    this._activeTransfer = true;
+    try {
+      return await fn();
+    } finally {
+      this._activeTransfer = false;
+    }
   }
 
   /**
@@ -444,16 +506,11 @@ export class LibfwClient {
       onProgress: (done, total) => this._emit({ type: 'progress', done, total }),
       loadState: (direction, path) => this._loadResumeState(direction, path),
       saveState: (direction, path, state) => {
-        // The in-memory browser-download fallback never commits bytes to
-        // disk, so a persisted download offset would be a phantom that
-        // poisons a later FS-API resume. Skip persisting download state
-        // while a fallback transfer is active.
         if (direction === 'download' && this._fallback) return Promise.resolve();
+        if (direction === 'download' && state && typeof state.etag === 'string' && state.etag) {
+          this._verifiedDownloadEtags.add(path);
+        }
         return Idb.saveState(`${direction}:${path}`, state).then(() => {
-          // The engine reports a durable offset every few MiB: use it to
-          // COMMIT the prefix to disk, so an interrupted download (a tab
-          // refresh or a crash — no `finally` block runs) still has a partial
-          // to resume from instead of starting over.
           if (direction === 'download') {
             return this._checkpointDownload(path, Number(state?.offset) || 0);
           }
@@ -540,20 +597,23 @@ export class LibfwClient {
    * @throws {LibfwError}
    */
   async downloadFolder(token, dirPath = '') {
-    const engine = await this._ready();
-    if (this._effectiveMode() === 'browser') {
-      return this._downloadViaBrowser(engine, token, dirPath, true);
-    }
-    this._dirHandle = await this._pickDirectory();
-    this._fileHandles.clear();
-    try {
-      return await engine.download_folder(this._options.baseUrl, token, dirPath);
-    } catch (err) {
-      throw toLibfwError(err);
-    } finally {
-      await this._flushWritables();
-      await this._syncResumeOffsets();
-    }
+    return this._withTransferLock(async () => {
+      const engine = await this._ready();
+      if (this._effectiveMode() === 'browser') {
+        return this._downloadViaBrowser(engine, token, dirPath, true);
+      }
+      this._dirHandle = await this._pickDirectory();
+      this._fileHandles.clear();
+      this._verifiedDownloadEtags.clear();
+      try {
+        return await engine.download_folder(this._options.baseUrl, token, dirPath);
+      } catch (err) {
+        throw toLibfwError(err);
+      } finally {
+        await this._flushWritables();
+        await this._syncResumeOffsets();
+      }
+    });
   }
 
   /**
@@ -573,31 +633,32 @@ export class LibfwClient {
    * @throws {LibfwError}
    */
   async downloadFile(token, filePath, opts = {}) {
-    const engine = await this._ready();
-    if (!filePath) throw new LibfwError('downloadFile requires a file path', 'path');
-    if (opts.fileName !== undefined) {
-      const name = String(opts.fileName);
-      // Reject anything that could escape the destination directory (the
-      // FS Access API would throw a raw TypeError anyway; fail uniformly).
-      if (!name || name === '.' || name === '..' || /[/\\]/.test(name)) {
-        throw new LibfwError(`invalid fileName: ${name}`, 'path');
+    return this._withTransferLock(async () => {
+      const engine = await this._ready();
+      if (!filePath) throw new LibfwError('downloadFile requires a file path', 'path');
+      if (opts.fileName !== undefined) {
+        const name = String(opts.fileName);
+        if (!name || name === '.' || name === '..' || /[/\\]/.test(name)) {
+          throw new LibfwError(`invalid fileName: ${name}`, 'path');
+        }
       }
-    }
-    this._singleFileName = opts.fileName ? String(opts.fileName) : null;
-    try {
-      if (this._effectiveMode() === 'browser') {
-        return await this._downloadViaBrowser(engine, token, filePath, false);
+      this._singleFileName = opts.fileName ? String(opts.fileName) : null;
+      this._verifiedDownloadEtags.clear();
+      try {
+        if (this._effectiveMode() === 'browser') {
+          return await this._downloadViaBrowser(engine, token, filePath, false);
+        }
+        this._dirHandle = await this._pickDirectory();
+        this._fileHandles.clear();
+        return await engine.download_file(this._options.baseUrl, token, filePath);
+      } catch (err) {
+        throw toLibfwError(err);
+      } finally {
+        this._singleFileName = null;
+        await this._flushWritables();
+        await this._syncResumeOffsets();
       }
-      this._dirHandle = await this._pickDirectory();
-      this._fileHandles.clear();
-      return await engine.download_file(this._options.baseUrl, token, filePath);
-    } catch (err) {
-      throw toLibfwError(err);
-    } finally {
-      this._singleFileName = null;
-      await this._flushWritables();
-      await this._syncResumeOffsets();
-    }
+    });
   }
 
   /**
@@ -627,34 +688,37 @@ export class LibfwClient {
       const { buffers, order, sizes } = this._fallback;
       if (isFolder) {
         const entries = [];
-        // Distinct virtual paths may map to the same display name (a custom
-        // `resolveDisplayName` is not required to be injective); duplicate
-        // names would silently shadow each other on extraction.
         const names = new Set();
-        const pushEntry = (name, data) => {
+        const pushEntry = (name, entry) => {
           if (names.has(name)) {
             throw new LibfwError(`duplicate download entry name: ${name}`, 'path');
           }
           names.add(name);
-          entries.push({ name, data });
+          entries.push({ name, ...entry });
         };
         for (const p of order) {
-          pushEntry(
-            await this._safeEntryName(p),
-            this._concatBuffers(buffers.get(p)?.chunks || [])
-          );
+          const buf = buffers.get(p);
+          pushEntry(await this._safeEntryName(p), {
+            chunks: buf ? buf.chunks : [],
+            size: buf ? buf.len : 0,
+            crc: buf ? crc32Final(buf.crc) : 0,
+          });
         }
         // Include files that were announced but produced no bytes (empty).
         for (const p of sizes.keys()) {
           if (!buffers.has(p)) {
-            pushEntry(await this._safeEntryName(p), new Uint8Array(0));
+            pushEntry(await this._safeEntryName(p), {
+              chunks: [],
+              size: 0,
+              crc: 0,
+            });
           }
         }
         this._triggerBrowserDownload(createZip(entries), await this._archiveName(path));
       } else {
-        const data = this._concatBuffers(buffers.get(path)?.chunks || []);
+        const chunks = buffers.get(path)?.chunks || [];
         this._triggerBrowserDownload(
-          new Blob([data], { type: 'application/octet-stream' }),
+          new Blob(chunks, { type: 'application/octet-stream' }),
           this._singleFileName || (await this._downloadName(path))
         );
       }
@@ -664,25 +728,6 @@ export class LibfwClient {
     } finally {
       this._fallback = null;
     }
-  }
-
-  /**
-   * Concatenate buffered chunks into one `Uint8Array`.
-   * @param {Uint8Array[]} bufs
-   * @returns {Uint8Array}
-   * @private
-   */
-  _concatBuffers(bufs) {
-    if (bufs.length === 0) return new Uint8Array(0);
-    if (bufs.length === 1) return bufs[0];
-    const len = bufs.reduce((n, b) => n + b.length, 0);
-    const out = new Uint8Array(len);
-    let off = 0;
-    for (const b of bufs) {
-      out.set(b, off);
-      off += b.length;
-    }
-    return out;
   }
 
   /**
@@ -801,31 +846,23 @@ export class LibfwClient {
    */
   async _onWriteChunk(path, offset, data) {
     if (this._fallback) {
-      // Browser-download fallback: collect chunks in memory instead of
-      // streaming to disk. Chunks arrive in order, so a plain append works.
       let buf = this._fallback.buffers.get(path);
       if (!buf) {
-        buf = { chunks: [], len: 0 };
+        buf = { chunks: [], len: 0, crc: 0xffffffff };
         this._fallback.buffers.set(path, buf);
         this._fallback.order.push(path);
       }
-      // A chunk whose absolute offset is BEFORE the buffered span means the
-      // engine restarted this file (an internal retry re-delivers the same
-      // byte range) — drop the partial buffer so the prefix is not duplicated
-      // in the produced blob/zip. Note: `offset === buf.len` is the NORMAL
-      // next-chunk case (chunk N ends exactly where chunk N+1 begins), so it
-      // must NOT be treated as a restart — otherwise the first chunk of every
-      // browser-mode download is silently dropped.
       if (offset < buf.len) {
+        this._fallback.buffered = Math.max(0, this._fallback.buffered - buf.len);
         buf.chunks = [];
         buf.len = 0;
+        buf.crc = 0xffffffff;
       }
       buf.chunks.push(data);
       buf.len += data.length;
-      // Runtime backstop for the in-memory cap: `onFileStart` pre-checks use
-      // the engine's declared size; an under-reported size (or a skipped
-      // fileStart on an unusual path) must still fail instead of growing the
-      // buffer unbounded.
+      if (this._fallback.isFolder) {
+        buf.crc = crc32Update(buf.crc, data);
+      }
       this._fallback.buffered += data.length;
       const max = this._maxFallbackBytes();
       if (max > 0 && this._fallback.buffered > max) {
@@ -1000,7 +1037,8 @@ export class LibfwClient {
 
   /**
    * Close (and forget) a file's writable, atomically committing the swap
-   * file to its final name. Best-effort so failure/abort never throws.
+   * file to its final name. Errors are propagated on normal completion so
+   * disk-full or rename failures are never silently swallowed.
    * @param {string} path virtual path
    * @returns {Promise<void>}
    * @private
@@ -1011,8 +1049,11 @@ export class LibfwClient {
       this._writables.delete(path);
       try {
         await entry.writable.close();
-      } catch {
-        /* best-effort flush on failure/abort */
+      } catch (err) {
+        throw new LibfwError(
+          `failed to finalize \`${path}\`: ${err?.message ?? err}`,
+          'storage'
+        );
       }
     }
   }
@@ -1074,7 +1115,8 @@ export class LibfwClient {
       for (let i = 0; i < segments.length - 1; i += 1) {
         dir = await dir.getDirectoryHandle(segments[i], { create: false });
       }
-      return await dir.getFileHandle(segments[segments.length - 1], { create: false });
+      const name = this._singleFileName || segments[segments.length - 1];
+      return await dir.getFileHandle(name, { create: false });
     } catch {
       return null; // missing dir or file, or no FS API
     }
@@ -1156,11 +1198,16 @@ export class LibfwClient {
    */
   async _syncResumeOffsets() {
     for (const [path, handle] of this._fileHandles) {
+      if (!this._verifiedDownloadEtags.has(path)) {
+        // Do not stamp a fresh download's partial bytes onto a stale ETag
+        // from an earlier version before the server's new ETag was persisted.
+        continue;
+      }
       try {
         const file = await handle.getFile();
         const size = file.size;
         const state = await Idb.loadState(`download:${path}`);
-        if (state && typeof state.etag === 'string') {
+        if (state && typeof state.etag === 'string' && state.etag) {
           await Idb.saveState(`download:${path}`, { ...state, offset: size, size });
         }
       } catch {
@@ -1168,6 +1215,7 @@ export class LibfwClient {
       }
     }
     this._fileHandles.clear();
+    this._verifiedDownloadEtags.clear();
   }
 
   // -------------------------------------------------------------- uploads
@@ -1189,12 +1237,8 @@ export class LibfwClient {
    * @throws {LibfwError}
    */
   async upload(token, files) {
-    // Snapshot the FileList SYNCHRONOUSLY, before any await: `input.files`
-    // is a LIVE list that the page typically clears (`input.value = ''`)
-    // right after the change event — while we await WASM init below, that
-    // clear would empty a captured FileList to zero entries and the upload
-    // would silently transfer 0 bytes. Copying the File objects now keeps
-    // them valid regardless of what the page does to the input afterwards.
+    // Snapshot the FileList synchronously before any await so clearing
+    // `input.value` after the change event cannot empty it.
     if (
       files !== undefined &&
       files !== null &&
@@ -1203,43 +1247,57 @@ export class LibfwClient {
     ) {
       files = Array.from(files);
     }
-    const engine = await this._ready();
-    this._uploadFiles.clear();
-    this._uploadPlan = [];
+    return this._withTransferLock(async () => {
+      const engine = await this._ready();
+      this._uploadFiles.clear();
+      this._uploadPlan = [];
 
-    if (files === undefined || files === null) {
-      if (typeof window === 'undefined' || typeof window.showDirectoryPicker !== 'function') {
-        throw new LibfwError('File System Access API is not available in this browser', 'unsupported');
+      if (files === undefined || files === null) {
+        if (typeof window === 'undefined' || typeof window.showDirectoryPicker !== 'function') {
+          throw new LibfwError('File System Access API is not available in this browser', 'unsupported');
+        }
+        const dir = await this._pickDirectory();
+        this._dirHandle = dir;
+        this._uploadPlan = await this._collectDirectoryFiles(dir, '', new Set());
+      } else {
+        this._uploadPlan = await this._collectProvidedFiles(files);
       }
-      const dir = await this._pickDirectory();
-      this._dirHandle = dir;
-      this._uploadPlan = await this._collectDirectoryFiles(dir, '');
-    } else {
-      this._uploadPlan = await this._collectProvidedFiles(files);
-    }
 
-    try {
-      return await engine.upload(this._options.baseUrl, token);
-    } catch (err) {
-      throw toLibfwError(err);
-    }
+      try {
+        return await engine.upload(this._options.baseUrl, token);
+      } catch (err) {
+        throw toLibfwError(err);
+      }
+    });
   }
 
   /**
-   * Walk a directory handle and build the upload plan.
+   * Walk a directory handle and build the upload plan, applying
+   * `options.resolveUploadPath` when configured.
    * @param {FileSystemDirectoryHandle} dir
    * @param {string} prefix virtual path prefix
+   * @param {Set<string>} [seen] duplicate-path guard
    * @returns {Promise<Array<{path:string,size:number,mtime:number}>>}
    * @private
    */
-  async _collectDirectoryFiles(dir, prefix) {
+  async _collectDirectoryFiles(dir, prefix, seen = new Set()) {
     const plan = [];
+    const resolve = this._options.resolveUploadPath;
     for await (const [name, handle] of dir.entries()) {
-      const path = prefix ? `${prefix}/${name}` : name;
+      const defaultPath = prefix ? `${prefix}/${name}` : name;
       if (handle.kind === 'directory') {
-        plan.push(...(await this._collectDirectoryFiles(handle, path)));
+        plan.push(...(await this._collectDirectoryFiles(handle, defaultPath, seen)));
       } else {
         const file = await handle.getFile();
+        let path = defaultPath;
+        if (typeof resolve === 'function') {
+          const mapped = await resolve(file, defaultPath);
+          if (mapped != null) path = String(mapped);
+        }
+        if (seen.has(path)) {
+          throw new LibfwError(`duplicate upload path: ${path}`, 'path');
+        }
+        seen.add(path);
         this._uploadFiles.set(path, file);
         plan.push({ path, size: file.size, mtime: Math.floor(file.lastModified / 1000) });
       }
@@ -1440,8 +1498,7 @@ export class LibfwClient {
       );
     }
     if (direction === undefined) {
-      await Idb.clear();
-      return 0;
+      return Idb.clear();
     }
     return Idb.clearDirection(direction);
   }

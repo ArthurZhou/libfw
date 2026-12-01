@@ -45,6 +45,7 @@ pub use libfw_core::{Capabilities, CompressionFormat, IntRange, Limits, ZripLeve
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native;
 
+/// Browser/WASM engine bindings (compiled on `wasm32` targets).
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
 #[cfg(target_arch = "wasm32")]

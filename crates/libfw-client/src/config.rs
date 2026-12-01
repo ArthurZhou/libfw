@@ -22,13 +22,12 @@ pub const DEFAULT_TIMEOUT_MS: u32 = 60_000;
 /// Runtime configuration of the WASM engine.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
-    /// Global cap on concurrent in-flight HTTP transfers (default 4).
+    /// Maximum number of files transferred concurrently (default 4).
     ///
-    /// Every upload chunk POST and download range GET acquires a permit from
-    /// a shared pool, so this bounds the engine's TOTAL network parallelism
-    /// — across all files AND all per-file windows combined (a single file
-    /// can still open up to `upload_window` / `download_window` requests, but
-    /// never more than `concurrency` in total).
+    /// The global in-flight HTTP request budget is
+    /// `concurrency × max(upload_window, download_window)` (see
+    /// [`ClientConfig::request_budget`]), so each active file can fill its own
+    /// per-file chunk/range window without starving peer files.
     pub concurrency: usize,
     /// In-flight chunk window for a single file's upload (default 8).
     ///
@@ -117,28 +116,34 @@ impl ClientConfig {
     }
 }
 
-/// Read an optional `u64`/`number` field from a JS object.
+/// Read an optional `u64`/`number` field from a JS object, rejecting
+/// non-finite or negative values.
 fn opt_u64(obj: &JsValue, key: &str) -> Option<u64> {
     Reflect::get(obj, &JsValue::from_str(key))
         .ok()
         .and_then(|v| v.as_f64())
+        .filter(|&f| f.is_finite() && f >= 0.0)
         .map(|f| f as u64)
 }
 
-/// Read an optional `usize` field from a JS object.
+/// Read an optional `usize` field from a JS object, rejecting non-finite or
+/// negative values.
 fn opt_usize(obj: &JsValue, key: &str) -> Option<usize> {
     Reflect::get(obj, &JsValue::from_str(key))
         .ok()
         .and_then(|v| v.as_f64())
+        .filter(|&f| f.is_finite() && f >= 0.0)
         .map(|f| f as usize)
 }
 
-/// Read an optional `u32` field from a JS object.
+/// Read an optional `u32` field from a JS object, rejecting non-finite or
+/// negative values.
 fn opt_u32(obj: &JsValue, key: &str) -> Option<u32> {
     Reflect::get(obj, &JsValue::from_str(key))
         .ok()
         .and_then(|v| v.as_f64())
-        .map(|f| f as u32)
+        .filter(|&f| f.is_finite() && f >= 0.0)
+        .map(|f| f.min(u32::MAX as f64) as u32)
 }
 
 /// Read an optional boolean field from a JS object.
@@ -149,7 +154,8 @@ fn opt_bool(obj: &JsValue, key: &str) -> Option<bool> {
 }
 
 /// Read an optional `compressLevel` field: a string name
-/// (`auto|fast|balanced|max`) or a numeric level.
+/// (`auto|fast|balanced|max`) or a finite numeric level. Unknown strings
+/// default to [`CompressLevel::Balanced`].
 fn opt_compress_level(obj: &JsValue) -> Option<CompressLevel> {
     let v = Reflect::get(obj, &JsValue::from_str("compressLevel")).ok()?;
     if let Some(s) = v.as_string() {
@@ -158,10 +164,12 @@ fn opt_compress_level(obj: &JsValue) -> Option<CompressLevel> {
             "fast" => CompressLevel::Fast,
             "balanced" => CompressLevel::Balanced,
             "max" => CompressLevel::Max,
-            _ => CompressLevel::Auto,
+            _ => CompressLevel::Balanced,
         });
     }
-    v.as_f64().map(|f| CompressLevel::Fixed(f as i32))
+    v.as_f64()
+        .filter(|f| f.is_finite())
+        .map(|f| CompressLevel::Fixed(f as i32))
 }
 
 impl ClientConfig {
@@ -239,6 +247,27 @@ impl ClientConfig {
     pub fn backoff_ms(&self, attempt: u32) -> u32 {
         backoff_ms(attempt, self.base_retry_delay_ms, self.max_retry_delay_ms)
     }
+
+    /// Equal-jittered exponential backoff for a 0-based retry attempt, in
+    /// `[backoff / 2, backoff]`, preventing synchronized retry storms.
+    pub fn jittered_backoff_ms(&self, attempt: u32) -> u32 {
+        let cap = self.backoff_ms(attempt);
+        if cap <= 1 {
+            return cap;
+        }
+        let half = cap / 2;
+        let span = cap - half;
+        half + (jitter_unit() * span as f64) as u32
+    }
+
+    /// Compute the delay before retry `attempt` (0-based), honoring a server
+    /// `Retry-After` hint when present (clamped to `max(max_retry_delay_ms, 60s)`).
+    pub fn retry_delay_ms(&self, attempt: u32, retry_after_ms: Option<u32>) -> u32 {
+        if let Some(ra) = retry_after_ms {
+            return ra.min(self.max_retry_delay_ms.max(60_000));
+        }
+        self.jittered_backoff_ms(attempt)
+    }
 }
 
 /// Pure exponential backoff: `min(max, base << attempt)` with saturation.
@@ -249,6 +278,101 @@ pub fn backoff_ms(attempt: u32, base: u32, max: u32) -> u32 {
     let shift = attempt.min(31);
     let doubled = (base as u64) << shift;
     doubled.min(max as u64) as u32
+}
+
+/// Uniform pseudo-random float in `[0.0, 1.0)` for retry jitter.
+fn jitter_unit() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Math::random().clamp(0.0, 0.999_999_999)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(n);
+        let bits = h.finish() >> 11; // 53 bits of mantissa
+        (bits as f64) / ((1u64 << 53) as f64)
+    }
+}
+
+/// Parse an HTTP `Retry-After` header value (delta-seconds or IMF-fixdate)
+/// into milliseconds relative to `now_epoch_ms`.
+pub(crate) fn parse_retry_after_ms_at(header: &str, now_epoch_ms: f64) -> Option<u32> {
+    let trimmed = header.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(secs.saturating_mul(1000).min(u32::MAX as u64) as u32);
+    }
+    let target_secs = parse_http_date_secs(trimmed)?;
+    let now_secs = (now_epoch_ms / 1000.0).floor() as i64;
+    let delta_secs = (target_secs - now_secs).max(0) as u64;
+    Some(delta_secs.saturating_mul(1000).min(u32::MAX as u64) as u32)
+}
+
+/// Parse an HTTP `Retry-After` header value using the current wall clock.
+pub(crate) fn parse_retry_after_ms(header: &str) -> Option<u32> {
+    parse_retry_after_ms_at(header, crate::tune::wall_clock_ms())
+}
+
+/// Parse an RFC 9110 IMF-fixdate (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`) into
+/// Unix epoch seconds.
+fn parse_http_date_secs(s: &str) -> Option<i64> {
+    // Strip optional weekday prefix ("Wed, ").
+    let rest = match s.split_once(',') {
+        Some((_, after)) => after.trim(),
+        None => s.trim(),
+    };
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() < 5 || !parts[4].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: i64 = parts[0].parse().ok()?;
+    let month: i64 = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let hms: Vec<&str> = parts[3].split(':').collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let hour: i64 = hms[0].parse().ok()?;
+    let min: i64 = hms[1].parse().ok()?;
+    let sec: i64 = hms[2].parse().ok()?;
+    if !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    // Howard Hinnant's civil-from-date days since 1970-01-01.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
 }
 
 #[cfg(test)]
@@ -285,6 +409,19 @@ mod tests {
     fn pure_backoff_saturates() {
         assert_eq!(backoff_ms(0, 500, 30_000), 500);
         assert_eq!(backoff_ms(6, 500, 30_000), 30_000);
+    }
+
+    #[test]
+    fn parses_retry_after_seconds_and_http_date() {
+        assert_eq!(parse_retry_after_ms_at("5", 0.0), Some(5_000));
+        assert_eq!(parse_retry_after_ms_at(" 0 ", 0.0), Some(0));
+        // 2015-10-21T07:28:00Z = 1445412480s
+        let now_ms = 1_445_412_470_000.0; // 10s before target
+        assert_eq!(
+            parse_retry_after_ms_at("Wed, 21 Oct 2015 07:28:00 GMT", now_ms),
+            Some(10_000)
+        );
+        assert_eq!(parse_retry_after_ms_at("invalid", now_ms), None);
     }
 
     #[test]

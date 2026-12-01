@@ -25,7 +25,7 @@ API works regardless.
 | Method | Route | Auth | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/` | no | embedded web UI (`index.html`, `include_str!`-embedded) |
-| `GET` | `/health` | no | service name, version, protocol, storage root |
+| `GET` | `/health` | no | service name, version, protocol |
 | `GET` | `/sdk/*` | no | the repository's `sdk/` directory (dev convenience) |
 | `GET`/`HEAD` | `/file/{*path}` | yes | download (`Range`, `ETag`, `If-Range`, zrip) |
 | `POST` | `/file/{*path}` | yes | upload (sequential or session chunks) |
@@ -42,10 +42,10 @@ wire contract.
 | --- | --- | --- |
 | `<storage-dir>` (argv) | `./data` | storage root (created if missing) |
 | `<port>` (argv) | `8080` | listen port on `127.0.0.1` |
-| `LIBFW_PATH_KEY` | unset | 64 hex chars → enable `EncryptedPathCodec` (AES-256-GCM shadow paths) |
+| `LIBFW_PATH_KEY` | unset | 64 hex chars → enable `EncryptedPathCodec` (fails fast on startup if invalid) |
 | `LIBFW_CLEANUP_INTERVAL` | `3600` | stale session-temp sweep period (`30s`, `15m`, `2h`, `1d`) |
 | `LIBFW_SESSION_TTL` | `24h` | max age of an abandoned `.libfw-sess-*` temp |
-| `LIBFW_TEMP_DIR` | unset | keep in-flight upload temps here instead of inside the storage root |
+| `LIBFW_TEMP_DIR` | unset | canonicalized directory for in-flight upload temps outside the storage root |
 
 ```bash
 # encrypted shadow paths
@@ -88,7 +88,9 @@ curl -H "Authorization: Bearer $TOKEN" "$BASE/dir/dir"
 - The dev verifier accepts the literal token `dev-token` and grants full
   read/write. Replace it before exposing the server — see
   [docs/authorization.md](../../docs/authorization.md).
-- CORS is permissive and `Cache-Control: no-store` is applied, both for
-  development convenience; tighten them for production.
+- CORS allows `Authorization`, `Range`, `If-Range`, `If-None-Match`, and
+  `x-libfw-*` (including `x-libfw-accept-compress`) and exposes `ETag`,
+  `Content-Range`, `Content-Length`, `Accept-Ranges`, `x-libfw-compress`, and
+  `x-libfw-compress-level`. Restrict allowed origins in production.
 - Session temps are swept in the background, so a client that vanishes
   mid-upload does not leak temporary files forever.
