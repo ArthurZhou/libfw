@@ -184,6 +184,20 @@ export interface LibfwClientOptions {
    */
   downloadMode?: 'auto' | 'fs' | 'browser';
   /**
+   * Publish a durable prefix of an in-progress `'fs'` download, so a hard
+   * refresh / crash can resume instead of restarting.
+   *
+   * Off by default. A checkpoint closes the writable and reopens it with
+   * `keepExistingData: true`, and Chromium implements that as a full copy of
+   * the file written so far (crbug.com/40255657), so on a fast link it costs
+   * more than it saves: e.g. a 2 GiB download at ~75 MiB/s pays ~8 s of stall
+   * at the 3/4 mark. Turn it on when crash-resume matters more than throughput
+   * (very large files on an unreliable link). Cancelling a transfer still
+   * resumes, with or without this option — the graceful path always persists
+   * the on-disk offset.
+   */
+  checkpointDownloads?: boolean;
+  /**
    * Memory cap (bytes) for the in-memory `'browser'` download fallback.
    * File sizes are pre-checked against it before buffering; a download that
    * would exceed it is rejected with a `too-large` error. `0` disables the

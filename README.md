@@ -19,8 +19,9 @@ clients.
 ```
 
 - **Resumable in both directions.** Downloads resume against a validated
-  `ETag`/offset; uploads resume from a server-side session temp, sending only
-  missing byte ranges.
+  `ETag`/offset (always after a cancel/failure; after a hard crash when
+  `checkpointDownloads` is on); uploads resume from a server-side session
+  temp, sending only missing byte ranges.
 - **Request-level parallelism.** Downloads issue concurrent `Range` GETs and
   uploads issue concurrent chunk POSTs, so a single stalled request does not
   block the rest.

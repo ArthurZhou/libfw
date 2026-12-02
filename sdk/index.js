@@ -368,6 +368,7 @@ export class LibfwClient {
       timeoutMs: 60000,
       wasmUrl: null,
       downloadMode: 'auto',
+      checkpointDownloads: false,
       maxFallbackBytes: 512 * 1024 * 1024,
       autoTune: false,
       tuneTtlMs: 60 * 60 * 1000,
@@ -383,8 +384,14 @@ export class LibfwClient {
     this._readyPromise = null;
     /** Whether a transfer is currently active on this client instance. */
     this._activeTransfer = false;
-    /** Paths whose download ETag in IDB is verified for the active run. */
-    this._verifiedDownloadEtags = new Set();
+    /**
+     * Per-path download ETag observed during the active run. The graceful end
+     * of a transfer persists `{ etag, offset }` from here, so a cancelled or
+     * failed download resumes at the bytes actually on disk even when no
+     * checkpoint was taken.
+     * @type {Map<string, string>}
+     */
+    this._downloadEtags = new Map();
     /** @type {FileSystemDirectoryHandle|null} selected download directory */
     this._dirHandle = null;
     /** @type {Map<string, FileSystemFileHandle>} path → file handle */
@@ -544,24 +551,27 @@ export class LibfwClient {
       onProgress: (done, total) => this._emit({ type: 'progress', done, total }),
       loadState: (direction, path) => this._loadResumeState(direction, path),
       saveState: (direction, path, state) => {
-        if (direction === 'download' && this._fallback) return Promise.resolve();
-        if (direction === 'download' && state && typeof state.etag === 'string' && state.etag) {
-          this._verifiedDownloadEtags.add(path);
-        }
-        const offset = Number(state?.offset) || 0;
-        // Publishing a prefix is not free (see `_checkpointDue`), so the
-        // engine's fixed 4 MiB save cadence must not translate into a
-        // filesystem checkpoint every time. Skip both the IDB write and the
-        // close/reopen until the plan says one is due; the persisted offset
-        // then always matches the prefix actually committed to disk.
-        if (direction === 'download' && !this._checkpointDue(path, offset)) {
-          return Promise.resolve();
-        }
-        return Idb.saveState(`${direction}:${path}`, state).then(() => {
-          if (direction === 'download') {
-            return this._checkpointDownload(path, offset);
+        if (direction === 'download') {
+          if (this._fallback) return Promise.resolve();
+          // Remember this run's ETag: the graceful end-of-transfer path uses it
+          // to persist the resume record even when no checkpoint (hence no
+          // IndexedDB write) ever happened.
+          if (state && typeof state.etag === 'string' && state.etag) {
+            this._downloadEtags.set(path, state.etag);
           }
-        });
+          // Checkpointing is opt-in: it publishes a durable prefix by closing
+          // the writable and reopening it with `keepExistingData`, which
+          // Chromium implements as a full copy of the file so far — see
+          // `_checkpointDue`. Skipping it keeps the write path at full speed;
+          // the cost is that a hard crash restarts the file from 0.
+          if (!this._options.checkpointDownloads) return Promise.resolve();
+          const offset = Number(state?.offset) || 0;
+          if (!this._checkpointDue(path, offset)) return Promise.resolve();
+          return Idb.saveState(`${direction}:${path}`, state).then(() =>
+            this._checkpointDownload(path, offset),
+          );
+        }
+        return Idb.saveState(`${direction}:${path}`, state);
       },
       getFileList: () => this._getFileList(),
       readFile: (path, offset, length) => this._readFile(path, offset, length),
@@ -651,7 +661,7 @@ export class LibfwClient {
       }
       this._dirHandle = await this._pickDirectory();
       this._fileHandles.clear();
-      this._verifiedDownloadEtags.clear();
+      this._downloadEtags.clear();
       try {
         return await engine.download_folder(this._options.baseUrl, token, dirPath);
       } catch (err) {
@@ -692,7 +702,7 @@ export class LibfwClient {
         }
       }
       this._singleFileName = opts.fileName ? String(opts.fileName) : null;
-      this._verifiedDownloadEtags.clear();
+      this._downloadEtags.clear();
       try {
         if (this._effectiveMode() === 'browser') {
           return await this._downloadViaBrowser(engine, token, filePath, false);
@@ -1284,24 +1294,25 @@ export class LibfwClient {
    */
   async _syncResumeOffsets() {
     for (const [path, handle] of this._fileHandles) {
-      if (!this._verifiedDownloadEtags.has(path)) {
+      const etag = this._downloadEtags.get(path);
+      if (!etag) {
         // Do not stamp a fresh download's partial bytes onto a stale ETag
-        // from an earlier version before the server's new ETag was persisted.
+        // from an earlier version before the server's new ETag was seen.
         continue;
       }
       try {
         const file = await handle.getFile();
         const size = file.size;
-        const state = await Idb.loadState(`download:${path}`);
-        if (state && typeof state.etag === 'string' && state.etag) {
-          await Idb.saveState(`download:${path}`, { ...state, offset: size, size });
-        }
+        // The record may not exist yet: with checkpointing off nothing wrote
+        // one. Persist it here so a cancel/failure still resumes from the bytes
+        // that `_flushWritables` just committed.
+        await Idb.saveState(`download:${path}`, { etag, offset: size, size });
       } catch {
         /* best-effort */
       }
     }
     this._fileHandles.clear();
-    this._verifiedDownloadEtags.clear();
+    this._downloadEtags.clear();
   }
 
   // -------------------------------------------------------------- uploads
