@@ -26,6 +26,28 @@ const IDB_NAME = 'libfw';
 const IDB_STORE = 'resume';
 
 /**
+ * Download checkpoint cadence.
+ *
+ * A checkpoint publishes the bytes written so far by closing the destination
+ * writable and reopening it with `keepExistingData: true` — and Chromium
+ * implements that by COPYING the whole existing file into a new swap file
+ * (crbug.com/40255657), so the cost of one checkpoint equals the size already
+ * on disk. Following the engine's fixed 4 MiB save cadence therefore made the
+ * total copy work quadratic in the file size (a 4 GiB download copied
+ * terabytes, with the stalls growing as it went).
+ *
+ * The gap is instead a fraction of the file: `CHECKPOINT_FRACTION` of the
+ * total, floored at `CHECKPOINT_MIN_BYTES` (so small files still resume) and
+ * capped at `CHECKPOINT_MAX_BYTES` (so a pathologically large file — or an
+ * unknown size — cannot stall for minutes). Over a whole transfer that is
+ * ~1.5x the file size in copies, at every size, while a crash loses at most
+ * the current gap (a quarter of the file, 4 GiB at most).
+ */
+const CHECKPOINT_FRACTION = 4; // one checkpoint per 25% of the file
+const CHECKPOINT_MIN_BYTES = 4 * 1024 * 1024;
+const CHECKPOINT_MAX_BYTES = 4 * 1024 * 1024 * 1024;
+
+/**
  * Uniform error type thrown by every SDK operation.
  *
  * @example
@@ -380,6 +402,18 @@ export class LibfwClient {
     this._fallback = null;
     /** Leaf-name override for the current single-file download, or `null`. */
     this._singleFileName = null;
+    /**
+     * Per-path download checkpoint plan: when the next durable prefix is due
+     * and the gap size to use after it.
+     * @type {Map<string, {next:number, step:number}>}
+     */
+    this._checkpointPlan = new Map();
+    /**
+     * Per-path total size announced by the engine (`onFileStart`), used to
+     * size the download checkpoint gap.
+     * @type {Map<string, number>}
+     */
+    this._fileSizes = new Map();
   }
 
   // ------------------------------------------------------------------ setup
@@ -478,6 +512,10 @@ export class LibfwClient {
   _makeCallbacks() {
     return {
       onFileStart: (path, size) => {
+        // Remember the authoritative total: the resume state's `size` field is
+        // an offset, not the file size, and `_checkpointDue` sizes the gap from
+        // the total (see CHECKPOINT_FRACTION).
+        this._fileSizes.set(path, size);
         if (this._fallback) {
           this._fallback.sizes.set(path, size);
           // Pre-check the in-memory cap BEFORE any bytes are buffered so an
@@ -510,9 +548,18 @@ export class LibfwClient {
         if (direction === 'download' && state && typeof state.etag === 'string' && state.etag) {
           this._verifiedDownloadEtags.add(path);
         }
+        const offset = Number(state?.offset) || 0;
+        // Publishing a prefix is not free (see `_checkpointDue`), so the
+        // engine's fixed 4 MiB save cadence must not translate into a
+        // filesystem checkpoint every time. Skip both the IDB write and the
+        // close/reopen until the plan says one is due; the persisted offset
+        // then always matches the prefix actually committed to disk.
+        if (direction === 'download' && !this._checkpointDue(path, offset)) {
+          return Promise.resolve();
+        }
         return Idb.saveState(`${direction}:${path}`, state).then(() => {
           if (direction === 'download') {
-            return this._checkpointDownload(path, Number(state?.offset) || 0);
+            return this._checkpointDownload(path, offset);
           }
         });
       },
@@ -612,6 +659,8 @@ export class LibfwClient {
       } finally {
         await this._flushWritables();
         await this._syncResumeOffsets();
+        this._checkpointPlan.clear();
+        this._fileSizes.clear();
       }
     });
   }
@@ -657,6 +706,8 @@ export class LibfwClient {
         this._singleFileName = null;
         await this._flushWritables();
         await this._syncResumeOffsets();
+        this._checkpointPlan.clear();
+        this._fileSizes.clear();
       }
     });
   }
@@ -939,16 +990,49 @@ export class LibfwClient {
   }
 
   /**
+   * Whether a download checkpoint (a durable prefix on disk) is due, and
+   * advance the per-path plan when it is.
+   *
+   * Called from the `saveState` callback, which the engine invokes every
+   * `RESUME_SAVE_EVERY` (4 MiB) bytes. Returning `false` is cheap and keeps
+   * both the IndexedDB write and the `close()`/reopen cycle — the expensive
+   * part — off the hot path. See `CHECKPOINT_*` for why the cadence is tied to
+   * the file size instead of the engine's fixed interval.
+   *
+   * @param {string} path virtual path
+   * @param {number} offset durable offset reported by the engine
+   * @returns {boolean} whether to checkpoint now
+   * @private
+   */
+  _checkpointDue(path, offset) {
+    const size = this._fileSizes.get(path) || 0;
+    let plan = this._checkpointPlan.get(path);
+    if (!plan) {
+      const step = size > 0
+        ? Math.min(Math.max(Math.floor(size / CHECKPOINT_FRACTION), CHECKPOINT_MIN_BYTES), CHECKPOINT_MAX_BYTES)
+        : CHECKPOINT_MIN_BYTES;
+      // The first publish is always cheap (tiny prefix), and it is what makes a
+      // very early crash resumable. Later ones follow the plan's gap.
+      plan = { next: offset + Math.min(step, CHECKPOINT_MIN_BYTES), step };
+      this._checkpointPlan.set(path, plan);
+      return true;
+    }
+    if (offset < plan.next) return false;
+    plan.next = offset + plan.step;
+    return true;
+  }
+
+  /**
    * Commit the bytes received so far for a download to disk.
    *
    * `createWritable()` only publishes the file on `close()` — everything else
    * lives in a Chromium swap file (`.name.crswap`) that is DISCARDED when the
    * page dies. A hard refresh mid-download would therefore find a 0-byte (or
-   * stale) target and restart from byte 0. The engine reports a durable
-   * offset every few MiB (`RESUME_SAVE_EVERY`), so this closes the writable
+   * stale) target and restart from byte 0. This closes the writable
    * (publishing the prefix) and immediately reopens it with
    * `keepExistingData` + `seek`, leaving a resumable partial on disk at the
-   * cost of one close/reopen per checkpoint.
+   * cost of one close/reopen per checkpoint (so: rarely — see
+   * `_checkpointDue`).
    *
    * Called from the `saveState` callback, which the engine awaits between
    * chunks — no write for this path is in flight here.
@@ -1013,6 +1097,8 @@ export class LibfwClient {
    * @private
    */
   async _onFileCompleted(path) {
+    this._checkpointPlan.delete(path);
+    this._fileSizes.delete(path);
     if (this._fallback) {
       // Nothing is open to flush in browser-download mode.
       this._emit({ type: 'fileCompleted', path });

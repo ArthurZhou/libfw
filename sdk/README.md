@@ -233,11 +233,17 @@ try {
 - **Download resume requires a real partial file**: `downloadMode: 'fs'`
   (or an injected `directoryHandle`). A hard refresh runs no cleanup code,
   so `createWritable()` would otherwise discard the `.crswap` and the target
-  would be 0 bytes. The SDK therefore **checkpoints**: whenever the engine
-  reports a durable offset (about every 4 MiB) it closes the writable and
-  reopens it with `keepExistingData` + `seek`, so a reload resumes from the
-  last checkpoint. Worst-case loss on a hard kill is one checkpoint
-  interval. The in-memory `'browser'` fallback always restarts from 0.
+  would be 0 bytes. The SDK therefore **checkpoints**: it closes the writable
+  and reopens it with `keepExistingData` + `seek`, so a reload resumes from the
+  last checkpoint.
+  This is deliberately *rare*: `createWritable({keepExistingData: true})`
+  copies the whole existing file into a new swap file
+  ([crbug 40255657](https://crbug.com/40255657)), so checkpointing on the
+  engine's 4 MiB save cadence made the copy work quadratic in the file size.
+  The gap is now a quarter of the file (4 MiB floor, 4 GiB ceiling), i.e. at
+  most 4 checkpoints per transfer and ~1.5x the file size in copies total;
+  worst-case loss on a hard kill is one gap. The in-memory `'browser'`
+  fallback always restarts from 0.
 - **Upload resume** works because the session temp lives on the server and
   the session id is the file's ETag (size + mtime): a reloaded page probes
   the same session and sends only the missing chunks. A request whose
