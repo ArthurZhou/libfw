@@ -89,7 +89,6 @@ directory picker, so they must run from a user gesture (a click handler).
 | `tuneTtlMs` | `3600000` (1 h) | how long a cached settle stays usable; `0` disables caching |
 | `wasmUrl` | auto | explicit URL of `libfw_client_bg.wasm` |
 | `downloadMode` | `'auto'` | `'auto'` \| `'fs'` \| `'browser'` |
-| `checkpointDownloads` | `false` | publish a durable prefix during an `'fs'` download (crash-resume) — costs a full copy of the file so far, per checkpoint |
 | `maxFallbackBytes` | `536870912` (512 MiB) | memory cap for the `'browser'` fallback; `0` disables |
 | `onEvent` | — | progress/lifecycle/tuning listener |
 | `directoryHandle` | — | pre-selected handle (or resolver) instead of `showDirectoryPicker` |
@@ -231,23 +230,14 @@ try {
 - Resume records (`etag`, `offset`, `size`) live in IndexedDB, keyed per
   path and direction, and are revalidated on every retry. `clearResumeStore`
   wipes them.
-- **Cancel / failure resumes; a hard crash does not.** `createWritable()`
+- **Cancel / failure resumes; a hard crash restarts from 0.** `createWritable()`
   only publishes the file on `close()`, so after a cancel, error or page
   navigation the SDK closes the stream and immediately persists
   `{ etag, offset }` for the bytes now on disk — the next attempt appends from
   there, with no re-fetch and no corruption. A *hard kill* (crash, forced
   refresh) runs no cleanup at all and Chromium discards the swap file, so the
-  target is 0 bytes and the next attempt restarts from the beginning.
-- **Opt-in crash resume**: `checkpointDownloads: true` closes and reopens the
-  writable with `keepExistingData` + `seek` during the transfer, so a hard
-  kill keeps the last checkpointed prefix. It is **off by default** because
-  Chromium implements `keepExistingData` by copying the whole existing file
-  into a new swap file ([crbug 40255657](https://crbug.com/40255657)) *and*
-  writes it back on `close()`: one checkpoint near the end of a 2 GiB download
-  costs ~8 s on a 300 MiB/s SSD, which is more than the restart it saves.
-  When enabled the gap is a quarter of the file (4 MiB floor, 4 GiB ceiling),
-  so a transfer pays ~1.5x its size in copies and a crash loses at most a
-  quarter. The in-memory `'browser'` fallback always restarts from 0.
+  target is 0 bytes and the next attempt restarts from the beginning. The
+  in-memory `'browser'` fallback always restarts from 0.
 - **Upload resume** works because the session temp lives on the server and
   the session id is the file's ETag (size + mtime): a reloaded page probes
   the same session and sends only the missing chunks. A request whose

@@ -8,12 +8,11 @@
  *              page must find the same session (the client session id is the
  *              file's ETag = size+mtime, which survives a reload) and re-send
  *              only the missing blocks.
- *   download — the bytes are on disk (fs mode) and the offset/ETag in
- *              IndexedDB. Chromium only publishes a `createWritable()` stream
- *              on `close()`, so the SDK checkpoints the prefix (close +
- *              reopen with `keepExistingData`) every time the engine reports a
- *              durable offset, letting the reloaded page resume from the last
- *              checkpoint instead of byte 0.
+ *   download — Chromium only publishes a `createWritable()` stream on `close()`,
+ *              so a hard refresh discards the uncommitted swap file and leaves
+ *              0 bytes on disk. Re-starting the download after the reload must
+ *              recover cleanly from byte 0 (no stale offset / corrupt file) and
+ *              finish byte-identically.
  *
  *   node tests/e2e/resume-refresh.cjs        (server on :8080, token dev-token)
  */
@@ -220,8 +219,8 @@ const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
   const partial = opfsAfterKill.find((e) => e.name === DOWN_NAME)?.size ?? 0;
   check('download: killed mid-transfer', dlKilledAt > 0 && dlKilledAt < DOWN_SIZE, `${dlKilledAt}/${DOWN_SIZE}`);
   check(
-    'download: a checkpointed prefix survived the refresh',
-    partial > 0 && partial < DOWN_SIZE,
+    'download: uncommitted swap was discarded on refresh (0 bytes on disk)',
+    partial === 0,
     `onDisk=${partial} (killed at ~${dlKilledAt})`,
   );
 
@@ -256,8 +255,8 @@ const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
   const firstStart = tail.length ? Number(String(tail[0]).replace('bytes=', '').split('-')[0]) : -1;
   check('download: completed after the refresh', outcome === 'completed', String(outcome));
   check(
-    'download: only the missing tail was re-fetched',
-    tail.length > 0 && firstStart >= partial,
+    'download: restarted cleanly from byte 0',
+    tail.length > 0 && firstStart === 0,
     `first=${tail[0]} (onDisk ${partial}, ${tail.length} ranges)`,
   );
   const downGot = await page.evaluate(
