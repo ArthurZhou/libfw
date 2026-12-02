@@ -374,12 +374,16 @@ impl PathCodec for EncryptedPathCodec {
 #[cfg(feature = "path-encrypt")]
 fn decode_hex(hex: &str) -> Option<[u8; 32]> {
     let hex = hex.trim();
-    if hex.len() != 64 {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
         return None;
     }
     let mut out = [0u8; 32];
     for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+        // Slice bytes, not the `&str`: slicing a string at a non-char
+        // boundary panics, and `hex` is arbitrary (possibly non-ASCII) input.
+        let pair = std::str::from_utf8(&bytes[i * 2..i * 2 + 2]).ok()?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
     }
     Some(out)
 }
@@ -390,6 +394,16 @@ mod encrypt_tests {
 
     const KEY_HEX: &str =
         "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+    /// A non-ASCII key must be rejected, not panic: `decode_hex` used to slice
+    /// the `&str` at byte offsets, which panics when an offset lands inside a
+    /// multi-byte character (this string is 64 *bytes* but 32 chars).
+    #[test]
+    fn from_hex_rejects_non_ascii_without_panicking() {
+        let bad = "é".repeat(32);
+        assert_eq!(bad.len(), 64);
+        assert!(EncryptedPathCodec::from_hex(&bad).is_err());
+    }
 
     #[test]
     fn round_trip_various_paths() {

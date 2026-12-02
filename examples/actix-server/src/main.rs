@@ -49,6 +49,8 @@ use tokio_stream::wrappers::ReceiverStream;
 
 const MAX_SESSION_ID_LEN: usize = 128;
 const WRITE_COALESCE_BYTES: usize = 1024 * 1024;
+/// Per-chunk body idle deadline (see the upload loops).
+const BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const DOWNLOAD_VARY: &str = "Accept-Encoding, x-libfw-accept-compress";
 
 /// A permissive token verifier for local development / demos.
@@ -546,9 +548,17 @@ async fn file_upload(
     let mut stream = body;
 
     let write_res: Result<(), HttpResponse> = async {
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk
-                .map_err(|_| HttpResponse::BadRequest().body("body stream error"))?;
+        loop {
+            // Per-chunk idle deadline: a slowloris body is cut off instead of
+            // pinning the handler (and, for `Resume`, its target) forever.
+            let chunk = match tokio::time::timeout(BODY_IDLE_TIMEOUT, stream.next()).await {
+                Err(_) => return Err(HttpResponse::RequestTimeout().finish()),
+                Ok(None) => break,
+                Ok(Some(Ok(chunk))) => chunk,
+                Ok(Some(Err(_))) => {
+                    return Err(HttpResponse::BadRequest().body("body stream error"));
+                }
+            };
             if decomp.is_some() {
                 let mut offset = 0usize;
                 while offset < chunk.len() {
@@ -685,10 +695,17 @@ async fn upload_session_actix(
     let mut pending = Vec::with_capacity(WRITE_COALESCE_BYTES);
 
     let write_res: Result<(), HttpResponse> = async {
-        while let Some(chunk) = body.next().await {
-            let chunk = match chunk {
-                Ok(c) => c,
+        loop {
+            let chunk = match tokio::time::timeout(BODY_IDLE_TIMEOUT, body.next()).await {
                 Err(_) => {
+                    // A stalled body is a transport event like a dropped
+                    // connection: keep the shared temp so resume still works.
+                    disconnected = true;
+                    return Err(HttpResponse::RequestTimeout().finish());
+                }
+                Ok(None) => break,
+                Ok(Some(Ok(c))) => c,
+                Ok(Some(Err(_))) => {
                     disconnected = true;
                     return Err(HttpResponse::BadRequest().body("body stream error"));
                 }

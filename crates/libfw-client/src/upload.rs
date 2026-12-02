@@ -20,7 +20,7 @@ use crate::config::ClientConfig;
 use crate::error::LibfwError;
 use crate::http::{
     auth_headers, fetch, file_url, read_all, register_abort, request, response_retry_after_ms,
-    sleep_ms, xhr_post, XhrBody,
+    wait_before_retry, xhr_post, XhrBody,
 };
 use crate::js::Callbacks;
 use crate::plan::{chunk_bounds, is_fully_covered, total_bytes, FileEntry};
@@ -206,7 +206,7 @@ async fn probe_session(
                 }
                 let delay = config.retry_delay_ms(attempts, retry_after);
                 attempts += 1;
-                sleep_ms(delay).await;
+                wait_before_retry(delay).await;
             }
         }
     }
@@ -494,7 +494,7 @@ async fn send_block(
                     "retrying chunk {start}..{end} of `{}` (attempt {attempts}): {e}",
                     file.path
                 ));
-                sleep_ms(delay).await;
+                wait_before_retry(delay).await;
             }
         }
     }
@@ -565,7 +565,7 @@ async fn commit_upload(
                     "retrying commit for `{}` (attempt {attempts}): {e}",
                     file.path
                 ));
-                sleep_ms(delay).await;
+                wait_before_retry(delay).await;
             }
         }
     }

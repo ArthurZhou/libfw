@@ -27,6 +27,9 @@ pub async fn sleep_ms(ms: u32) {
     if ms == 0 {
         return;
     }
+    // `setTimeout` takes an i32; a larger delay would cast negative and fire
+    // immediately (turning retry backoff into a busy loop).
+    let ms = ms.min(i32::MAX as u32);
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {
         let Some(window) = web_sys::window() else {
             let _ = resolve.call0(&JsValue::UNDEFINED);
@@ -50,6 +53,41 @@ pub fn register_abort(control: &TaskControl, ctrl: &AbortController) -> AbortGua
     control.register_abort(move || {
         ctrl.abort();
     })
+}
+
+/// Whether the browser currently reports a usable network connection.
+///
+/// Assumed `true` when there is no `navigator` (Web Worker, native host): the
+/// check is an optimisation for the offline case, not a gate.
+pub fn is_online() -> bool {
+    web_sys::window()
+        .map(|w| w.navigator().on_line())
+        .unwrap_or(true)
+}
+
+/// How long a retry waits for connectivity to come back before giving up and
+/// consuming a normal retry attempt (5 minutes).
+///
+/// Without this, the whole retry budget (`max_retries` × jittered backoff,
+/// ~3.5s by default) is spent inside a single Wi-Fi switch or VPN flap, and a
+/// resumable transfer fails for no reason.
+const ONLINE_WAIT_MAX_MS: u32 = 5 * 60 * 1000;
+
+/// Sleep before a retry, first waiting out an outage.
+///
+/// If the browser says it is offline, poll until it is online again (up to
+/// [`ONLINE_WAIT_MAX_MS`]) *before* the backoff sleep, so a dropped link pauses
+/// the transfer instead of burning its retry budget. Resume state makes the
+/// eventual retry cheap.
+pub async fn wait_before_retry(delay_ms: u32) {
+    if !is_online() {
+        let mut waited = 0u32;
+        while !is_online() && waited < ONLINE_WAIT_MAX_MS {
+            sleep_ms(1000).await;
+            waited += 1000;
+        }
+    }
+    sleep_ms(delay_ms).await;
 }
 
 /// Parse an HTTP `Retry-After` header from a fetch `Response`, if present.
@@ -117,6 +155,8 @@ fn with_timeout(
     if ms == 0 {
         return promise;
     }
+    // See `sleep_ms`: never hand `setTimeout` a value that casts negative.
+    let ms = ms.min(i32::MAX as u32);
     let Some(window) = web_sys::window() else {
         return promise;
     };
@@ -278,14 +318,12 @@ where
 
 /// The body of an upload request.
 ///
-/// Compressed chunks live in WASM memory and are wrapped in a `Blob` before
-/// calling `xhr.send`; uncompressed chunks are handed over as a `File.slice`
-/// `Blob` view so the browser streams directly from disk without copying into
-/// JS or WASM memory.
+/// Compressed chunks live in WASM memory and are handed to `xhr.send` as a
+/// typed array (one copy into the JS heap); uncompressed chunks are passed as a
+/// `File.slice` `Blob` view so the browser streams directly from disk without
+/// copying into JS or WASM memory.
 pub enum XhrBody<'a> {
     /// Bytes living in WASM linear memory (compressed payloads, empty bodies).
-    /// Wrapped in a `Blob` for `xhr.send` so the browser owns the bytes once
-    /// without per-request typed-array copying.
     Bytes(&'a [u8]),
     /// A JS `Blob` (typically a `File.slice`) streamed directly by the browser.
     Blob(&'a web_sys::Blob),
@@ -294,12 +332,9 @@ pub enum XhrBody<'a> {
 /// Send `body` once the request is set up, accepting either representation.
 fn xhr_send(xhr: &XmlHttpRequest, body: &XhrBody<'_>) -> Result<(), JsValue> {
     match body {
-        XhrBody::Bytes(bytes) => {
-            let arr = js_sys::Uint8Array::new_with_length(bytes.len() as u32);
-            arr.copy_from(bytes);
-            let blob = web_sys::Blob::new_with_u8_array_sequence(&js_sys::Array::of1(&arr))?;
-            xhr.send_with_opt_blob(Some(&blob))
-        }
+        // `send` accepts a typed array directly; wrapping it in a `Blob` first
+        // copies the whole compressed chunk a second time for no benefit.
+        XhrBody::Bytes(bytes) => xhr.send_with_opt_u8_array(Some(bytes)),
         XhrBody::Blob(blob) => xhr.send_with_opt_blob(Some(blob)),
     }
 }
@@ -629,7 +664,7 @@ pub async fn fetch_capabilities(
                 }
                 let delay = config.retry_delay_ms(attempts, retry_after);
                 attempts += 1;
-                sleep_ms(delay).await;
+                wait_before_retry(delay).await;
             }
         }
     }

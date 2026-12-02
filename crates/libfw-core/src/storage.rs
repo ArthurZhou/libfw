@@ -51,11 +51,18 @@ pub trait UploadSink: Send {
 
     /// Write `buf` at an absolute `offset` within the destination.
     ///
-    /// Sequential-only sinks may ignore `offset` and append instead (the
-    /// default). Positional sinks (used by the concurrent "session" upload
-    /// path) seek to `offset` first, so out-of-order chunks land in the
-    /// right place.
-    async fn write_at(&mut self, _offset: u64, buf: &[u8]) -> Result<(), StorageError> {
+    /// Sequential-only sinks may leave this default in place: it appends only
+    /// when `offset` equals the sink's current length (a strictly sequential
+    /// write) and otherwise fails with
+    /// [`StorageError::Unsupported`], so a concurrent "session" upload can
+    /// never be silently interleaved into the wrong place. Positional sinks
+    /// (such as the bundled filesystem backend) seek to `offset` instead.
+    async fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), StorageError> {
+        if offset != self.len().await? {
+            return Err(StorageError::Unsupported(
+                "this write sink does not support positional writes",
+            ));
+        }
         self.write(buf).await
     }
 

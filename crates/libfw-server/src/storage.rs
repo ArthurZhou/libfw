@@ -93,13 +93,16 @@ impl std::fmt::Debug for SessionState {
 impl SessionState {
     /// Record `range` as received and persist the sidecar, in one short
     /// critical section.
+    ///
+    /// The sidecar is rewritten on every batch on purpose: it must never lag
+    /// the temp file, because a crash between batches would otherwise leave
+    /// blocks on disk that the next probe does not know about (a silent
+    /// re-send at best). Batches are already coalesced to ~1 MiB, so the list
+    /// stays short for the normal sequential/near-sequential case.
     async fn record(&self, range: ChunkRange) -> Result<(), StorageError> {
         let mut guard = self.ranges.lock().await;
         merge_range(&mut guard.ranges, range);
-        if let Some(blocks) = guard.blocks_path.clone() {
-            persist_ranges(&blocks, &guard.ranges).await?;
-        }
-        Ok(())
+        persist_session_ranges(&mut guard).await
     }
 
     /// A snapshot of the received ranges.
@@ -110,6 +113,14 @@ impl SessionState {
     /// Retire the sidecar path and return the previous path, if any.
     async fn take_blocks_path(&self) -> Option<PathBuf> {
         self.ranges.lock().await.blocks_path.take()
+    }
+}
+
+/// Write the session's current range list to its sidecar, if it still has one.
+async fn persist_session_ranges(state: &mut SessionRanges) -> Result<(), StorageError> {
+    match state.blocks_path.clone() {
+        Some(blocks) => persist_ranges(&blocks, &state.ranges).await,
+        None => Ok(()),
     }
 }
 

@@ -8,7 +8,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::{BoxStream, Stream, StreamExt};
 use libfw_core::auth::{Action, AuthError};
 use libfw_core::capabilities::Capabilities;
 use libfw_core::claims::TokenClaims;
@@ -103,12 +103,19 @@ impl IntoResponse for ApiError {
                     .into_response();
             }
             ApiError::Storage(StorageError::TooManySessions) => {
-                return (
+                let mut resp = (
                     StatusCode::TOO_MANY_REQUESTS,
                     "too many concurrent upload sessions; finish or wait for the sweeper"
                         .to_string(),
                 )
                     .into_response();
+                // Tell well-behaved clients when to come back instead of
+                // letting them hot-loop against the quota.
+                resp.headers_mut().insert(
+                    header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static("60"),
+                );
+                return resp;
             }
             ApiError::Storage(StorageError::TooLarge(_)) => {
                 return (
@@ -509,6 +516,34 @@ async fn write_at_batch(
 /// keeping peak memory O(1)).
 const WRITE_COALESCE_BYTES: usize = 1024 * 1024;
 
+/// How long a request body may stay silent before the upload is abandoned.
+///
+/// This is a **per-chunk** idle deadline, not an overall request deadline: a
+/// 50 GiB upload over a slow link is unaffected as long as bytes keep
+/// arriving, while a slowloris client that trickles one byte per minute is cut
+/// off. Without it a single request can pin a handler, a temp file and (for
+/// `Resume`) a per-target lock forever.
+const BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Await the next body chunk, failing after [`BODY_IDLE_TIMEOUT`] of silence.
+///
+/// `Ok(None)` is a clean end-of-body; a stalled or broken stream is an error.
+async fn next_body_chunk<S, E>(stream: &mut S) -> Result<Option<Bytes>, ApiError>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(BODY_IDLE_TIMEOUT, stream.next()).await {
+        Ok(None) => Ok(None),
+        Ok(Some(Ok(chunk))) => Ok(Some(chunk)),
+        Ok(Some(Err(e))) => Err(ApiError::Io(io::Error::other(e.to_string()))),
+        Err(_) => Err(ApiError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "request body stalled: no data received within the idle timeout",
+        ))),
+    }
+}
+
 /// Offload one step of streaming decompression to `spawn_blocking`, decoding
 /// complete frames up to `WRITE_COALESCE_BYTES` per batch so peak memory stays
 /// O(1) even for highly compressible multi-frame chunks (> 16 MiB) and Tokio
@@ -661,12 +696,15 @@ async fn upload_session(
     let mut pending: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
 
     let write_result: Result<(), ApiError> = async {
-        while let Some(chunk) = stream.next().await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
+        loop {
+            let chunk = match next_body_chunk(&mut stream).await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                // A stalled body is a transport event exactly like a dropped
+                // connection: keep the shared temp so the client can resume.
                 Err(e) => {
                     disconnected = true;
-                    return Err(ApiError::Io(std::io::Error::other(e)));
+                    return Err(e);
                 }
             };
             if decomp.is_some() {
@@ -862,12 +900,20 @@ pub(crate) async fn upload(
     let mut decomp = (format != CompressionFormat::None).then(|| decompressor(format));
     let mut appended = 0u64;
     let mut stream = body.into_data_stream();
+    // Coalesce network-sized chunks into ~1 MiB writes. Hyper delivers 16–64
+    // KiB chunks, so writing each one straight through costs a `write_all` +
+    // `flush` (plus a range record, for sessions) per chunk — ~300k syscalls
+    // for a 10 GiB body.
+    let mut pending: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
 
     // Run the streaming writes; on any failure abort the (temp) sink so no
     // partial target or orphan temp file is left behind.
     let write_result: Result<(), ApiError> = async {
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| ApiError::Io(std::io::Error::other(e)))?;
+        loop {
+            let chunk = match next_body_chunk(&mut stream).await? {
+                Some(chunk) => chunk,
+                None => break,
+            };
             if decomp.is_some() {
                 let mut offset = 0usize;
                 while offset < chunk.len() {
@@ -877,15 +923,19 @@ pub(crate) async fn upload(
                     loop {
                         let (data, has_more) = decompress_step(&mut decomp, next_slice.take()).await?;
                         if !data.is_empty() {
-                            write_batch(
-                                &mut sink,
-                                &state,
-                                resume_offset,
-                                meta.size,
-                                &mut appended,
-                                &data,
-                            )
-                            .await?;
+                            pending.extend_from_slice(&data);
+                            if pending.len() >= WRITE_COALESCE_BYTES {
+                                write_batch(
+                                    &mut sink,
+                                    &state,
+                                    resume_offset,
+                                    meta.size,
+                                    &mut appended,
+                                    &pending,
+                                )
+                                .await?;
+                                pending.clear();
+                            }
                         }
                         if !has_more {
                             break;
@@ -893,18 +943,34 @@ pub(crate) async fn upload(
                     }
                 }
             } else if !chunk.is_empty() {
-                write_batch(
-                    &mut sink,
-                    &state,
-                    resume_offset,
-                    meta.size,
-                    &mut appended,
-                    &chunk,
-                )
-                .await?;
+                pending.extend_from_slice(&chunk);
+                if pending.len() >= WRITE_COALESCE_BYTES {
+                    write_batch(
+                        &mut sink,
+                        &state,
+                        resume_offset,
+                        meta.size,
+                        &mut appended,
+                        &pending,
+                    )
+                    .await?;
+                    pending.clear();
+                }
             }
         }
         finish_decompressor(&mut decomp).await?;
+        if !pending.is_empty() {
+            write_batch(
+                &mut sink,
+                &state,
+                resume_offset,
+                meta.size,
+                &mut appended,
+                &pending,
+            )
+            .await?;
+            pending.clear();
+        }
         Ok(())
     }
     .await;
@@ -977,6 +1043,32 @@ async fn list_dir_impl(
 // Body stream helpers
 // ---------------------------------------------------------------------------
 
+/// How long a download pump waits for the consumer (the socket) to drain one
+/// chunk before giving up on the response.
+///
+/// The channel holds 4 × 64 KiB, so this bounds the minimum sustainable
+/// throughput at ~2 KiB/s while making sure a stalled client cannot pin a
+/// blocking-pool thread — and, through pool exhaustion, block upload
+/// decompression — indefinitely.
+const STREAM_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Push one chunk into the download channel, waiting at most
+/// [`STREAM_SEND_TIMEOUT`] for space. Returns `false` when the consumer is gone
+/// or too slow, which ends the pump.
+fn send_chunk(
+    tx: &mpsc::Sender<Result<Bytes, io::Error>>,
+    item: Result<Bytes, io::Error>,
+) -> bool {
+    match tx.try_send(item) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(item)) => tokio::runtime::Handle::current()
+            .block_on(async { tokio::time::timeout(STREAM_SEND_TIMEOUT, tx.send(item)).await })
+            .map(|sent| sent.is_ok())
+            .unwrap_or(false),
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
 /// Turn a blocking reader into an async byte stream, running both file reads
 /// and optional zstd compression inside `spawn_blocking` so Tokio worker
 /// threads are never blocked on disk I/O or CPU-bound compression.
@@ -1005,14 +1097,14 @@ fn body_stream(
                         match comp.finish(&mut tail) {
                             Ok(()) => {
                                 if !tail.is_empty() {
-                                    let _ = tx.blocking_send(Ok(Bytes::from(tail)));
+                                    let _ = send_chunk(&tx, Ok(Bytes::from(tail)));
                                 }
                             }
                             Err(e) => {
-                                let _ = tx.blocking_send(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    e,
-                                )));
+                                let _ = send_chunk(
+                                    &tx,
+                                    Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+                                );
                             }
                         }
                     }
@@ -1030,22 +1122,22 @@ fn body_stream(
                                 Bytes::from(out)
                             }
                             Err(e) => {
-                                let _ = tx.blocking_send(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    e,
-                                )));
+                                let _ = send_chunk(
+                                    &tx,
+                                    Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+                                );
                                 break;
                             }
                         }
                     } else {
                         Bytes::from(buf)
                     };
-                    if tx.blocking_send(Ok(chunk)).is_err() {
-                        break; // consumer dropped
+                    if !send_chunk(&tx, Ok(chunk)) {
+                        break; // consumer dropped or stalled
                     }
                 }
                 Err(e) => {
-                    let _ = tx.blocking_send(Err(e));
+                    let _ = send_chunk(&tx, Err(e));
                     break;
                 }
             }

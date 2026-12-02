@@ -20,7 +20,7 @@ use crate::config::ClientConfig;
 use crate::error::LibfwError;
 use crate::http::{
     auth_headers, dir_url, fetch, file_url, read_all, register_abort, request,
-    response_retry_after_ms, sleep_ms, stream_body,
+    response_retry_after_ms, stream_body, wait_before_retry,
 };
 use crate::js::Callbacks;
 use crate::plan::{total_bytes, FileEntry};
@@ -87,7 +87,7 @@ async fn list_dir(
                 }
                 let delay = config.retry_delay_ms(attempts, retry_after);
                 attempts += 1;
-                sleep_ms(delay).await;
+                wait_before_retry(delay).await;
             }
         }
     }
@@ -97,6 +97,12 @@ async fn list_dir(
 ///
 /// Iterative with an explicit stack so deep directory trees neither blow
 /// the compiler recursion limit nor the WASM call stack.
+///
+/// The paths come from the server and are therefore untrusted: they are
+/// validated with the same syntax rules the server enforces (no absolute
+/// paths, `..`, backslashes, control characters) before they may be used as a
+/// local write target, and a directory is only expanded once so a malicious
+/// listing that repeats a parent entry cannot loop forever.
 async fn collect_files(
     base_url: &str,
     token: &str,
@@ -105,12 +111,25 @@ async fn collect_files(
     config: &ClientConfig,
 ) -> Result<Vec<FileEntry>, LibfwError> {
     let mut out = Vec::new();
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut stack = vec![path.to_string()];
+    visited.insert(path.to_string());
     while let Some(dir) = stack.pop() {
+        control.check()?;
         for entry in list_dir(base_url, token, &dir, control, config).await? {
+            if entry.path.starts_with('/')
+                || libfw_core::auth::has_unsafe_path_syntax(&entry.path)
+            {
+                return Err(LibfwError::Protocol(format!(
+                    "server listed an unsafe path: `{}`",
+                    entry.path
+                )));
+            }
             if entry.is_dir {
-                stack.push(entry.path);
-            } else {
+                if visited.insert(entry.path.clone()) {
+                    stack.push(entry.path);
+                }
+            } else if visited.insert(entry.path.clone()) {
                 out.push(FileEntry {
                     path: entry.path,
                     size: entry.size,
@@ -273,7 +292,7 @@ async fn download_file(
                     if tune.borrow().enabled() {
                         tune_tick(tune, control, control.done_bytes(), None, true);
                     }
-                    sleep_ms(delay).await;
+                    wait_before_retry(delay).await;
                 }
             }
             continue;
@@ -385,7 +404,7 @@ async fn download_file(
                 if tune.borrow().enabled() {
                     tune_tick(tune, control, control.done_bytes(), None, true);
                 }
-                sleep_ms(delay).await;
+                wait_before_retry(delay).await;
             }
         }
     }
@@ -478,7 +497,7 @@ async fn fetch_meta(
                 }
                 let delay = config.retry_delay_ms(attempts, retry_after);
                 attempts += 1;
-                sleep_ms(delay).await;
+                wait_before_retry(delay).await;
             }
         }
     }
@@ -559,7 +578,7 @@ async fn download_chunk_with_retry(
                 callbacks.log(&format!(
                     "retrying chunk {start}..{end} of `{path}` (attempt {attempts}): {e}"
                 ));
-                sleep_ms(delay).await;
+                wait_before_retry(delay).await;
             }
         }
     }
@@ -1048,8 +1067,23 @@ async fn stream_download(
         control.report_progress_if(&callbacks)?;
     }
 
+    // A body stream can end "cleanly" before the last byte (an intermediary
+    // closing an idle HTTP/1.1 connection surfaces as `done: true`, not as an
+    // error). Without this check the short file is reported as a success and
+    // `finish_download` persists `offset = size`, so every later run classifies
+    // it as already complete — a permanent, silent corruption. The parallel
+    // path has always validated its contiguous coverage; this is the
+    // sequential path's equivalent.
+    let received = file_offset.get();
+    if received != final_size {
+        return Err(LibfwError::Protocol(format!(
+            "download of `{}` ended at {received} bytes, expected {final_size}",
+            file.path
+        )));
+    }
+
     Ok(DownloadOutcome {
-        size: final_size.max(file_offset.get()),
+        size: received,
     })
 }
 

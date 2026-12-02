@@ -229,7 +229,10 @@ impl ClientConfig {
             cfg.max_retry_delay_ms = v;
         }
         if let Some(v) = opt_u32(opts, "timeoutMs") {
-            cfg.timeout_ms = v;
+            // Clamp to what `setTimeout` accepts: a value above `i32::MAX`
+            // casts negative in JS, which fires the timer *immediately* and
+            // aborts every request with a spurious timeout.
+            cfg.timeout_ms = v.min(i32::MAX as u32);
         }
         if let Some(v) = opt_bool(opts, "autoTune") {
             cfg.auto_tune = v;

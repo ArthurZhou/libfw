@@ -167,10 +167,18 @@ impl Validator for PathValidator {
     }
 }
 
-/// Rejects NUL bytes, backslashes, `..` traversal segments, and Windows drive
-/// prefixes (e.g. `C:`) so authorization cannot be bypassed via path syntax.
-fn has_unsafe_path_syntax(path: &str) -> bool {
+/// Rejects NUL bytes, backslashes, control characters, `..` traversal
+/// segments, and Windows drive prefixes (e.g. `C:`) so authorization cannot be
+/// bypassed via path syntax.
+///
+/// Public because every layer that materialises a peer-supplied path — the
+/// server before resolving, the client before writing a downloaded tree to
+/// disk (zip-slip) — must apply the same rules.
+pub fn has_unsafe_path_syntax(path: &str) -> bool {
     if path.contains('\0') || path.contains('\\') {
+        return true;
+    }
+    if path.chars().any(|c| c.is_control()) {
         return true;
     }
     for seg in path.split('/') {
@@ -179,6 +187,13 @@ fn has_unsafe_path_syntax(path: &str) -> bool {
         }
         let bytes = seg.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return true;
+        }
+        // On Windows a colon anywhere in a segment starts an alternate data
+        // stream (`file.txt:$DATA`), which the commit rename would happily
+        // create — hidden data that only the drive-prefix check above misses.
+        #[cfg(windows)]
+        if seg.contains(':') {
             return true;
         }
     }

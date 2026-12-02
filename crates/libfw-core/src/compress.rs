@@ -321,14 +321,24 @@ impl Compressor for ZripCompressor {
             .encoder
             .as_mut()
             .ok_or_else(|| std::io::Error::other("compressor already finished"))?;
-        // Finalize the previous chunk's frame and hand back its compressed
-        // bytes.
-        if self.dirty {
-            let finished = encoder.reset(Vec::new())?;
-            out.extend_from_slice(&finished);
+        // Split oversize input into `CHUNK_SIZE` pieces so every emitted frame
+        // stays decodable by [`ZripDecompressor`] (which rejects frames larger
+        // than [`MAX_FRAME_OUTPUT`] and buffers at most [`MAX_PENDING_FRAME`]).
+        // Callers are *documented* to feed ≤ `CHUNK_SIZE`, but the adaptive
+        // tuner can negotiate a larger chunk size, so enforcing the invariant
+        // here is what keeps the two sides symmetric.
+        for piece in input.chunks(MAX_FRAME_OUTPUT) {
+            // Finalize the previous piece's frame and append its compressed
+            // bytes. `reset` hands back only that frame's bytes (the encoder's
+            // writer is replaced with the empty `Vec` passed in), so the result
+            // must be appended — `out` may already hold earlier frames.
+            if self.dirty {
+                let finished = encoder.reset(Vec::new())?;
+                out.extend_from_slice(&finished);
+            }
+            encoder.write_all(piece)?;
+            self.dirty = true;
         }
-        encoder.write_all(input)?;
-        self.dirty = true;
         Ok(())
     }
 
@@ -398,22 +408,9 @@ impl ZripDecompressor {
                             limit: MAX_FRAME_OUTPUT,
                         });
                     }
-                    let decoded = {
-                        let frame = &self.pending[self.cursor..self.cursor + len];
-                        zrip::decompress_with_limit(frame, MAX_FRAME_OUTPUT).map_err(|e| {
-                            DecompressError::Io(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                e,
-                            ))
-                        })?
-                    };
-                    // Enforce the per-call budget *before* appending so the
-                    // memory spike of a multi-frame bomb never materializes.
-                    if added.saturating_add(decoded.len()) > max_add {
-                        return Err(DecompressError::TooLarge { limit: max_add });
-                    }
-                    out.extend_from_slice(&decoded);
-                    added = added.saturating_add(decoded.len());
+                    let frame = &self.pending[self.cursor..self.cursor + len];
+                    let decoded_len = decode_frame(frame, out, content_size, added, max_add)?;
+                    added = added.saturating_add(decoded_len);
                     self.cursor += len;
                 }
                 FrameBoundary::Incomplete => {
@@ -434,6 +431,55 @@ impl ZripDecompressor {
 impl Default for ZripDecompressor {
     fn default() -> Self {
         ZripDecompressor::new()
+    }
+}
+
+/// Decode one complete zstd frame, appending it to `out`.
+///
+/// When the frame header declares its content size (what this encoder always
+/// writes) the per-call budget is checked *before* decoding and the output is
+/// appended in place via `zrip::decompress_into` — no intermediate `Vec` and no
+/// second copy. Frames without a declared size fall back to the limited
+/// decoder, where [`MAX_FRAME_OUTPUT`] is the only guard.
+///
+/// `added` is the number of bytes already appended by this call; the returned
+/// value is the number appended by this frame.
+fn decode_frame(
+    frame: &[u8],
+    out: &mut Vec<u8>,
+    content_size: Option<u64>,
+    added: usize,
+    max_add: usize,
+) -> Result<usize, DecompressError> {
+    fn invalid(e: zrip::DecompressError) -> DecompressError {
+        DecompressError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+    match content_size {
+        Some(cs) => {
+            // A frame can never produce more than its declared size; check the
+            // cumulative budget before allocating anything.
+            let cs = cs as usize;
+            if added.saturating_add(cs) > max_add {
+                return Err(DecompressError::TooLarge { limit: max_add });
+            }
+            let before = out.len();
+            zrip::decompress_into(frame, out).map_err(invalid)?;
+            let produced = out.len().saturating_sub(before);
+            if produced > cs {
+                return Err(DecompressError::TooLarge {
+                    limit: MAX_FRAME_OUTPUT,
+                });
+            }
+            Ok(produced)
+        }
+        None => {
+            let decoded = zrip::decompress_with_limit(frame, MAX_FRAME_OUTPUT).map_err(invalid)?;
+            if added.saturating_add(decoded.len()) > max_add {
+                return Err(DecompressError::TooLarge { limit: max_add });
+            }
+            out.extend_from_slice(&decoded);
+            Ok(decoded.len())
+        }
     }
 }
 
@@ -493,16 +539,8 @@ impl Decompressor for ZripDecompressor {
                         limit: MAX_FRAME_OUTPUT,
                     });
                 }
-                let decoded = {
-                    let frame = &self.pending[self.cursor..self.cursor + len];
-                    zrip::decompress_with_limit(frame, MAX_FRAME_OUTPUT).map_err(|e| {
-                        DecompressError::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            e,
-                        ))
-                    })?
-                };
-                out.extend_from_slice(&decoded);
+                let frame = &self.pending[self.cursor..self.cursor + len];
+                decode_frame(frame, out, content_size, 0, MAX_OUTPUT_PER_CALL)?;
                 self.cursor += len;
                 if self.cursor >= self.pending.len() || self.cursor >= STREAM_BUF_SIZE {
                     self.compact_pending();
@@ -878,6 +916,36 @@ mod tests {
         d.decompress(&compressed, &mut plain).unwrap();
         d.finish(&mut plain).unwrap();
         assert_eq!(plain.len(), 8 * STREAM_BUF_SIZE);
+    }
+
+    #[test]
+    fn oversize_input_is_split_into_decodable_frames() {
+        // The adaptive tuner can negotiate a chunk far larger than
+        // `MAX_FRAME_OUTPUT`. `compress` must split it, otherwise it emits one
+        // oversize frame that every `ZripDecompressor` rejects (`TooLarge` /
+        // `Invalid`) and the transfer dies at the receiver.
+        let data: Vec<u8> = (0..MAX_FRAME_OUTPUT * 2 + 123)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut c = ZripCompressor::new(ZRIP_DEFAULT_LEVEL).unwrap();
+        let mut compressed = Vec::new();
+        c.compress(&data, &mut compressed).unwrap();
+        c.finish(&mut compressed).unwrap();
+
+        // The spec-compatible streaming path (`decompress`).
+        let mut d = ZripDecompressor::new();
+        let mut plain = Vec::new();
+        d.decompress(&compressed, &mut plain).unwrap();
+        d.finish(&mut plain).unwrap();
+        assert_eq!(plain, data);
+
+        // The frame-at-a-time path used by the upload handler.
+        let mut d = ZripDecompressor::new();
+        d.push(&compressed).unwrap();
+        let mut frame_out = Vec::new();
+        while d.next_frame(&mut frame_out).unwrap() {}
+        d.finish_frames().unwrap();
+        assert_eq!(frame_out, data);
     }
 
     #[test]

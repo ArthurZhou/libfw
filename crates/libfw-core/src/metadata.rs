@@ -123,8 +123,15 @@ impl TransferPlan {
     }
 
     /// The total number of bytes covered by the plan.
+    ///
+    /// Saturating: chunk sizes come from a peer-supplied header, and an
+    /// overflowing sum must not panic (debug) or wrap to a tiny value
+    /// (release) — either would turn a bogus plan into a bypass of the size
+    /// checks that compare against this total.
     pub fn total_bytes(&self) -> u64 {
-        self.chunks.iter().map(|c| c.size).sum()
+        self.chunks
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(c.size))
     }
 }
 
@@ -227,10 +234,16 @@ pub fn encode_file_meta_header(meta: &FileMeta) -> String {
 }
 
 /// Decode base64 [`FileMeta`] from the [`crate::HEADER_FILE_META`] header.
+///
+/// Invalid UTF-8 is rejected rather than repaired: `from_utf8_lossy` would
+/// silently replace bytes with U+FFFD, making the upload target a *different*
+/// path than the client asked for.
 pub fn decode_file_meta_header(header: &str) -> Result<FileMeta, serde_json::Error> {
     let raw = base64_decode(header)
         .map_err(|e| serde_json::Error::io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
-    decode_file_meta(&String::from_utf8_lossy(&raw))
+    let text = String::from_utf8(raw)
+        .map_err(|e| serde_json::Error::io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+    decode_file_meta(&text)
 }
 
 #[cfg(test)]

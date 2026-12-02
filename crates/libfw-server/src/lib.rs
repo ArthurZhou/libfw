@@ -492,14 +492,20 @@ pub fn router(state: Arc<ServerState>) -> Router {
 
 /// Normalize and validate a virtual path from the URL.
 ///
-/// Rejects absolute paths, `..` segments, NUL bytes, backslashes, Windows
-/// drive prefixes (e.g. `C:`), and empty segments.
+/// Rejects absolute paths, `..` segments, NUL bytes, control characters,
+/// backslashes, Windows drive prefixes (e.g. `C:`), empty segments, and — on
+/// Windows — alternate-data-stream colons and reserved device names
+/// (`CON`, `NUL`, `COM1`, …), all of which would otherwise let an upload land
+/// somewhere other than the file the client named.
 pub fn validate_rel_path(path: &str) -> Result<String, &'static str> {
     if path.contains('\0') {
         return Err("path contains NUL byte");
     }
     if path.contains('\\') {
         return Err("path must not contain backslashes");
+    }
+    if path.chars().any(|c| c.is_control()) {
+        return Err("path contains control characters");
     }
     if path.starts_with('/') {
         return Err("path must be relative");
@@ -514,6 +520,16 @@ pub fn validate_rel_path(path: &str) -> Result<String, &'static str> {
                 if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
                     return Err("path must not contain drive prefixes");
                 }
+                #[cfg(windows)]
+                if seg.contains(':') {
+                    // `name:stream` creates an alternate data stream on NTFS:
+                    // invisible to normal tooling and a containment bypass.
+                    return Err("path must not contain alternate data stream separators");
+                }
+                #[cfg(windows)]
+                if is_windows_reserved_name(seg) {
+                    return Err("path uses a reserved Windows device name");
+                }
                 if !out.is_empty() {
                     out.push('/');
                 }
@@ -522,6 +538,22 @@ pub fn validate_rel_path(path: &str) -> Result<String, &'static str> {
         }
     }
     Ok(out)
+}
+
+/// Whether `segment` is a Windows reserved device name (`CON`, `NUL`, `NUL.txt`,
+/// `COM1`, …) or ends in a dot/space, which Windows silently strips — both let
+/// two different virtual paths collapse onto one real file.
+#[cfg(windows)]
+fn is_windows_reserved_name(segment: &str) -> bool {
+    if segment.ends_with('.') || segment.ends_with(' ') {
+        return true;
+    }
+    let stem = segment.split('.').next().unwrap_or(segment);
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -620,5 +652,42 @@ mod path_tests {
         assert!(crate::validate_rel_path("C:/secret.txt").is_err());
         assert!(crate::validate_rel_path("docs/D:/secret.txt").is_err());
         assert_eq!(crate::validate_rel_path("docs/a.txt").unwrap(), "docs/a.txt");
+    }
+
+    #[test]
+    fn validate_rel_path_rejects_control_characters() {
+        // A newline/CR in a filename can split or smuggle log lines and header
+        // values; neither is ever a legitimate virtual path.
+        assert!(crate::validate_rel_path("docs/a\nb.txt").is_err());
+        assert!(crate::validate_rel_path("docs/a\rb.txt").is_err());
+        assert!(crate::validate_rel_path("docs/a\u{7f}b.txt").is_err());
+        assert!(crate::validate_rel_path("docs/正常.txt").is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn validate_rel_path_rejects_windows_ads_and_device_names() {
+        // `file.txt:$DATA` is an alternate data stream, not the named file.
+        assert!(crate::validate_rel_path("docs/file.txt:$DATA").is_err());
+        assert!(crate::validate_rel_path("docs/file.txt:stream").is_err());
+        // Reserved device names and silently-stripped trailing characters
+        // collapse two virtual paths onto one real file.
+        assert!(crate::validate_rel_path("docs/CON").is_err());
+        assert!(crate::validate_rel_path("docs/NUL.txt").is_err());
+        assert!(crate::validate_rel_path("docs/COM1").is_err());
+        assert!(crate::validate_rel_path("docs/a.").is_err());
+        assert!(crate::validate_rel_path("docs/a ").is_err());
+        assert!(crate::validate_rel_path("docs/a.txt").is_ok());
+    }
+
+    #[test]
+    fn unsafe_path_syntax_is_shared_with_clients() {
+        // The client reuses this to reject server-listed paths before writing
+        // them to disk (zip-slip), so it must stay public and strict.
+        use libfw_core::auth::has_unsafe_path_syntax;
+        assert!(has_unsafe_path_syntax("../etc/passwd"));
+        assert!(has_unsafe_path_syntax("docs/../x"));
+        assert!(has_unsafe_path_syntax("docs\\x"));
+        assert!(!has_unsafe_path_syntax("docs/a.txt"));
     }
 }
